@@ -1,0 +1,7 @@
+node_modules/
+dist/
+
+# Local editor/tooling config: launch.json carries an absolute path.
+.claude/
+
+.DS_Store

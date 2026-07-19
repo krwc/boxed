@@ -1,0 +1,274 @@
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { GTAOPass } from 'three/addons/postprocessing/GTAOPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import type { TriMesh } from './geometry';
+
+const OAK = 0xddc9a3;
+const WALNUT = 0xa98963;
+
+export class Preview {
+  private renderer: THREE.WebGLRenderer;
+  private scene = new THREE.Scene();
+  private camera: THREE.PerspectiveCamera;
+  private controls: OrbitControls;
+  /** z-up model space parented under a y-up group. */
+  private modelGroup = new THREE.Group();
+  private boxMesh: THREE.Mesh | null = null;
+  private lidMesh: THREE.Mesh | null = null;
+  private lidRestZ = 0;
+  private lidTravel = 0;
+  private openFrac = 0;
+
+  private boxMat = new THREE.MeshStandardMaterial({ color: OAK, roughness: 0.62, metalness: 0 });
+  private lidMat = new THREE.MeshStandardMaterial({ color: WALNUT, roughness: 0.58, metalness: 0 });
+  private key: THREE.DirectionalLight;
+  private rake: THREE.DirectionalLight;
+  private composer!: EffectComposer;
+  private ao!: GTAOPass;
+  /** Set whenever the image needs redrawing; see the render loop. */
+  private dirty = true;
+
+  invalidate(): void {
+    this.dirty = true;
+  }
+  /** Key-light direction, kept separate: its position gets rescaled to the
+   *  model on every fit, so it cannot double as the direction. Mostly to
+   *  the side rather than straight overhead, so the cast shadow reaches
+   *  clear of the box instead of hiding underneath it. */
+  private keyDir = new THREE.Vector3(0.78, 0.85, 0.3).normalize();
+
+  constructor(container: HTMLElement) {
+    this.renderer = new THREE.WebGLRenderer({ antialias: true });
+    this.renderer.shadowMap.enabled = true;
+    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    // No tone mapping: the composer's output pass would apply it to the
+    // whole frame including the flat background colour, turning the linen
+    // backdrop grey. This palette has no highlights that need filmic
+    // rolloff, so the light levels below are simply tuned directly.
+    this.renderer.toneMapping = THREE.NoToneMapping;
+    container.appendChild(this.renderer.domElement);
+
+    this.scene.background = new THREE.Color(0xf1ede4);
+
+    // Soft studio surroundings: gives every facet a slightly different
+    // reflection, which is what makes shallow grooves legible at all.
+    const pmrem = new THREE.PMREMGenerator(this.renderer);
+    this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+    this.scene.environmentIntensity = 0.22;
+    pmrem.dispose();
+
+    this.camera = new THREE.PerspectiveCamera(38, 1, 1, 3000);
+    this.camera.position.set(150, 130, 190);
+
+    this.controls = new OrbitControls(this.camera, this.renderer.domElement);
+    this.controls.enableDamping = true;
+    this.controls.dampingFactor = 0.08;
+    this.controls.maxPolarAngle = Math.PI / 2 - 0.02;
+    this.controls.target.set(0, 20, 0);
+
+    const hemi = new THREE.HemisphereLight(0xfff8ec, 0xbfb4a2, 0.22);
+    this.scene.add(hemi);
+
+    // Key light, high and to the side: casts the ground shadow.
+    this.key = new THREE.DirectionalLight(0xfff2dd, 0.95);
+    this.key.position.copy(this.keyDir);
+    this.key.castShadow = true;
+    this.key.shadow.mapSize.set(2048, 2048);
+    this.key.shadow.bias = -0.0005;
+    this.key.shadow.normalBias = 0.4;
+    this.key.shadow.radius = 3;
+    this.scene.add(this.key);
+    this.scene.add(this.key.target);
+
+    // Raking light, deliberately shallow and from the opposite side to the
+    // key: skims along the walls so each groove throws a hard little shadow
+    // onto its own flank. This is what makes flutes and slats read as
+    // relief rather than as flat shading.
+    this.rake = new THREE.DirectionalLight(0xffffff, 0.55);
+    this.rake.position.set(-0.5, 0.16, 0.85).normalize();
+    this.scene.add(this.rake);
+
+    const fill = new THREE.DirectionalLight(0xe8f0f2, 0.22);
+    fill.position.set(-0.6, 0.5, -0.8).normalize();
+    this.scene.add(fill);
+
+    const ground = new THREE.Mesh(
+      new THREE.CircleGeometry(1200, 64),
+      new THREE.ShadowMaterial({ opacity: 0.17 }),
+    );
+    ground.rotation.x = -Math.PI / 2;
+    ground.receiveShadow = true;
+    this.scene.add(ground);
+
+    // Our geometry is z-up; three.js is y-up.
+    this.modelGroup.rotation.x = -Math.PI / 2;
+    this.scene.add(this.modelGroup);
+
+    // Ambient occlusion. Without it a slot floor faces straight up and so
+    // is lit exactly like the outer top surface, which makes the visible
+    // wedge of floor read as a stray bright triangle instead of a recess.
+    // A multisampled target: once EffectComposer is in play the renderer's
+    // own `antialias` flag does nothing, because the scene is drawn into
+    // these targets rather than the canvas. Without this the fine grooves
+    // alias badly into moire.
+    const size = this.renderer.getSize(new THREE.Vector2());
+    const target = new THREE.WebGLRenderTarget(size.x, size.y, {
+      samples: 4,
+      type: THREE.HalfFloatType,
+    });
+    this.composer = new EffectComposer(this.renderer, target);
+    this.composer.addPass(new RenderPass(this.scene, this.camera));
+    this.ao = new GTAOPass(this.scene, this.camera);
+    this.ao.output = GTAOPass.OUTPUT.Default;
+    this.composer.addPass(this.ao);
+    this.composer.addPass(new OutputPass());
+
+    let lastW = 0;
+    let lastH = 0;
+    const resize = () => {
+      const { clientWidth: w, clientHeight: h } = container;
+      if (w === lastW && h === lastH) return;
+      lastW = w;
+      lastH = h;
+      this.renderer.setSize(w, h);
+      this.composer.setSize(w, h);
+      this.ao.setSize(w, h);
+      this.camera.aspect = w / h;
+      this.camera.updateProjectionMatrix();
+      this.fit();
+      this.invalidate();
+    };
+    new ResizeObserver(resize).observe(container);
+    resize();
+
+    // Render on demand. Ambient occlusion, a 2048 shadow map and a
+    // multisampled target are far too expensive to redraw 60 times a second
+    // for a model that only changes when the user does something — that
+    // pins a laptop's GPU for no benefit. Anything that changes the image
+    // calls `invalidate()`; damped orbiting keeps firing `change` until it
+    // settles, so motion stays smooth.
+    this.controls.addEventListener('change', () => this.invalidate());
+    this.renderer.setAnimationLoop(() => {
+      if (!this.dirty) return;
+      this.dirty = false;
+      this.controls.update();
+      this.composer.render();
+    });
+  }
+
+  private toGeometry(mesh: TriMesh): THREE.BufferGeometry {
+    let geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(mesh.positions, 3));
+    geo.setIndex(new THREE.BufferAttribute(mesh.indices, 1));
+    // Flat, per-face normals. Crease-angle smoothing looks tempting for the
+    // sampled curve of a flute, but a rounded corner meets a flat wall
+    // tangentially, so the shared vertices get an averaged normal that is
+    // wrong for the wall — and a wall is only two triangles, so that error
+    // interpolates across the whole face as a visible diagonal seam. Flat
+    // normals keep every face exactly as the solid defines it.
+    geo = geo.toNonIndexed();
+    geo.computeVertexNormals();
+    return geo;
+  }
+
+  private fittedFor = '';
+
+  /** Keep the current viewing angle but re-frame the camera so the box
+   *  fits both the vertical and horizontal field of view. */
+  private fit(): void {
+    const { w, d, h } = this.lastSize;
+    if (w <= 0) return;
+    const key = `${w},${d},${h},${this.camera.aspect.toFixed(2)}`;
+    if (key === this.fittedFor) return;
+    this.fittedFor = key;
+    const radius = 0.5 * Math.hypot(w, d, h);
+    const vHalf = THREE.MathUtils.degToRad(this.camera.fov / 2);
+    const hHalf = Math.atan(Math.tan(vHalf) * this.camera.aspect);
+    const dist = (radius / Math.sin(Math.min(vHalf, hHalf))) * 1.15;
+    const center = new THREE.Vector3(0, h / 2, 0);
+    const dir = this.camera.position.clone().sub(this.controls.target).normalize();
+    this.controls.target.copy(center);
+    this.camera.position.copy(center).addScaledVector(dir, dist);
+
+    // Wrap the shadow frustum tightly around the box: a fixed frustum
+    // would spend most of the shadow map on empty ground and leave the
+    // pattern's own shadows blocky.
+    const s = this.key.shadow.camera;
+    const pad = radius * 1.25;
+    s.left = -pad;
+    s.right = pad;
+    s.top = pad;
+    s.bottom = -pad;
+    s.near = 0.5;
+    s.far = radius * 8;
+    s.updateProjectionMatrix();
+    this.key.position.copy(this.keyDir).multiplyScalar(radius * 3).add(center);
+    this.key.target.position.copy(center);
+    this.key.target.updateMatrixWorld();
+
+    // AO reach scales with the box, so a 40 mm tray and a 300 mm one get
+    // the same look rather than the same absolute radius in millimetres.
+    this.ao.updateGtaoMaterial({
+      radius: radius * 0.22,
+      distanceExponent: 1,
+      thickness: radius * 0.5,
+      scale: 1.1,
+      samples: 16,
+      distanceFallOff: 1,
+      screenSpaceRadius: false,
+    });
+  }
+
+  /**
+   * @param lidRestZ z where the closed lid sits (groove bottom)
+   * @param lidTravel how far the lid slides out at 100 % open
+   */
+  update(box: TriMesh, lid: TriMesh | null, size: { w: number; d: number; h: number }, lidRestZ: number, lidTravel: number): void {
+    this.lastSize = size;
+    this.fit();
+    for (const m of [this.boxMesh, this.lidMesh]) {
+      if (m) {
+        this.modelGroup.remove(m);
+        m.geometry.dispose();
+      }
+    }
+    this.lidMesh = null;
+
+    this.boxMesh = new THREE.Mesh(this.toGeometry(box), this.boxMat);
+    this.boxMesh.castShadow = this.boxMesh.receiveShadow = true;
+    this.boxMesh.position.set(-size.w / 2, -size.d / 2, 0);
+    this.modelGroup.add(this.boxMesh);
+
+    if (lid) {
+      this.lidMesh = new THREE.Mesh(this.toGeometry(lid), this.lidMat);
+      this.lidMesh.castShadow = this.lidMesh.receiveShadow = true;
+      this.modelGroup.add(this.lidMesh);
+    }
+    this.lidRestZ = lidRestZ;
+    this.lidTravel = lidTravel;
+    this.placeLid();
+    this.invalidate();
+  }
+
+  private lastSize = { w: 0, d: 0, h: 0 };
+
+  private placeLid(): void {
+    if (!this.lidMesh) return;
+    this.lidMesh.position.set(
+      -this.lastSize.w / 2,
+      -this.lastSize.d / 2 - this.openFrac * this.lidTravel,
+      this.lidRestZ,
+    );
+  }
+
+  setOpen(frac: number): void {
+    this.openFrac = frac;
+    this.placeLid();
+    this.invalidate();
+  }
+}

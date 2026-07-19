@@ -1,0 +1,530 @@
+import Module from 'manifold-3d';
+import type { ManifoldToplevel, Manifold, Vec2 } from 'manifold-3d';
+import { CHAMFER, derive, type Params, type Derived } from './params';
+
+let M: ManifoldToplevel;
+
+export async function initManifold(): Promise<void> {
+  M = await Module();
+  M.setup();
+}
+
+/** A plain triangle soup, safe to keep after wasm objects are freed. */
+export interface TriMesh {
+  positions: Float32Array; // xyz per vertex
+  indices: Uint32Array;
+}
+
+export interface BuildResult {
+  box: TriMesh;
+  lid: TriMesh | null;
+  derived: Derived;
+}
+
+/**
+ * Rounded rectangle polygon, counter-clockwise.
+ * Corner radii in CCW order starting at (x0,y0):
+ * [front-left, front-right, back-right, back-left] with y0 = front.
+ */
+function roundedRect(
+  x0: number, y0: number, x1: number, y1: number,
+  radii: [number, number, number, number],
+  seg?: number,
+): Vec2[] {
+  const maxR = Math.min((x1 - x0) / 2, (y1 - y0) / 2) - 1e-4;
+  const r = radii.map((v) => Math.max(0, Math.min(v, maxR)));
+  // Segment count follows the radius rather than being fixed, so a large
+  // corner is not drawn with the same dozen chords as a small one. A fixed
+  // count makes big radii visibly faceted; the target here is a 0.25 mm
+  // chord, which puts the flats far below what a nozzle can resolve.
+  if (seg === undefined) {
+    const rMax = Math.max(...r);
+    seg = Math.max(12, Math.min(48, Math.ceil((Math.PI / 2) * rMax / 0.4)));
+  }
+  const pts: Vec2[] = [];
+  // Corner centers, start angles, and the sharp-corner point,
+  // CCW starting at front-right.
+  const corners: Array<[number, number, number, number, Vec2]> = [
+    [x1 - r[1], y0 + r[1], -90, r[1], [x1, y0]],
+    [x1 - r[2], y1 - r[2], 0, r[2], [x1, y1]],
+    [x0 + r[3], y1 - r[3], 90, r[3], [x0, y1]],
+    [x0 + r[0], y0 + r[0], 180, r[0], [x0, y0]],
+  ];
+  for (const [cx, cy, a0, cr, sharp] of corners) {
+    if (cr <= 1e-6) {
+      pts.push(sharp);
+      continue;
+    }
+    for (let i = 0; i <= seg; i++) {
+      const a = ((a0 + (90 * i) / seg) * Math.PI) / 180;
+      pts.push([cx + cr * Math.cos(a), cy + cr * Math.sin(a)]);
+    }
+  }
+  return pts;
+}
+
+function extrudeZ(poly: Vec2[], z0: number, z1: number): Manifold {
+  return M.Manifold.extrude([poly], z1 - z0).translate([0, 0, z0]);
+}
+
+/**
+ * A solid tapering linearly from one outline at z0 to another at z1. Every
+ * outline here is a rounded rectangle, which is convex, so the convex hull
+ * of two thin slabs is exactly the ruled surface between them. Used for
+ * 45-degree slopes (self-supporting) and for chamfers.
+ */
+function loft(bottom: Vec2[], z0: number, top: Vec2[], z1: number): Manifold {
+  const t = Math.min(0.002, (z1 - z0) / 4);
+  const a = extrudeZ(bottom, z0, z0 + t);
+  const b = extrudeZ(top, z1 - t, z1);
+  const h = M.Manifold.hull([a, b]);
+  a.delete();
+  b.delete();
+  return h;
+}
+
+/**
+ * The rounded-rect outline, sampled densely and displaced inward along the
+ * outward normal by `depth(s)` where `s` is the arc length along the
+ * perimeter. Used to carve vertical wall patterns; because the displacement
+ * is a function of arc length it wraps around the corners seamlessly.
+ * The total perimeter is an exact multiple of the returned effective pitch,
+ * so the pattern closes on itself without a seam.
+ */
+function displacedOutline(
+  x0: number, y0: number, x1: number, y1: number, r: number,
+  pitch: number,
+  depth: (sInPitch: number, effPitch: number) => number,
+  /** Width of the varying part of the profile; omit if it fills the period. */
+  featureWidth?: number,
+): Vec2[] {
+  const maxR = Math.min((x1 - x0) / 2, (y1 - y0) / 2) - 1e-4;
+  r = Math.max(0.01, Math.min(r, maxR));
+  type Seg =
+    | { kind: 'line'; px: number; py: number; tx: number; ty: number; len: number }
+    | { kind: 'arc'; cx: number; cy: number; a0: number; len: number };
+  const segs: Seg[] = [];
+  const line = (px: number, py: number, qx: number, qy: number) => {
+    const len = Math.hypot(qx - px, qy - py);
+    if (len > 1e-9) segs.push({ kind: 'line', px, py, tx: (qx - px) / len, ty: (qy - py) / len, len });
+  };
+  const arc = (cx: number, cy: number, a0: number) =>
+    segs.push({ kind: 'arc', cx, cy, a0, len: (r * Math.PI) / 2 });
+  // CCW, same start as roundedRect: front-right corner arc first.
+  arc(x1 - r, y0 + r, -90);
+  line(x1, y0 + r, x1, y1 - r);
+  arc(x1 - r, y1 - r, 0);
+  line(x1 - r, y1, x0 + r, y1);
+  arc(x0 + r, y1 - r, 90);
+  line(x0, y1 - r, x0, y0 + r);
+  arc(x0 + r, y0 + r, 180);
+  line(x0 + r, y0, x1 - r, y0);
+
+  const total = segs.reduce((a, s) => a + s.len, 0);
+  const n = Math.max(4, Math.round(total / pitch));
+  const eff = total / n;
+
+  // Sample positions are locked to the pattern period: every repeat uses the
+  // same set of offsets, so all grooves come out identical. Marching at a
+  // fixed step instead lets the sample phase drift against the period, which
+  // makes some grooves land on their full width and others only on their
+  // edges — visible as hairline or broken grooves, and as moire.
+  const featW = Math.min(featureWidth ?? eff, eff);
+  const rest = eff - featW;
+  // Budget the point count first, so a fine pitch on a large box cannot
+  // explode the mesh; the shape of the profile still wins the samples.
+  const MAX_SAMPLES = 40000;
+  const perPeriod = Math.max(6, Math.floor(MAX_SAMPLES / n));
+  // Target chord length along the profile. A flute is a cosine, so it is
+  // only as smooth as the polyline drawn through it: too few samples and
+  // the scallops come out visibly faceted, in the preview and in the
+  // slicer alike, since this is real geometry and not a shading artifact.
+  // 0.08 mm is well under both a 0.4 mm nozzle and a printer's XY step, so
+  // the facets land below anything that can be printed or seen.
+  const CHORD = 0.12;
+  const featCount = Math.min(
+    Math.max(8, Math.ceil(featW / CHORD)),
+    Math.max(6, Math.floor(perPeriod * (rest > 1e-6 ? 0.7 : 1))),
+  );
+  const offsets: number[] = [];
+  for (let k = 0; k < featCount; k++) offsets.push((featW * k) / featCount);
+  if (rest > 1e-6) {
+    // The flat run still needs enough points to follow a corner arc.
+    const restCount = Math.min(
+      Math.max(1, Math.ceil(rest / 0.6)),
+      Math.max(1, perPeriod - featCount),
+    );
+    for (let k = 0; k < restCount; k++) offsets.push(featW + (rest * k) / restCount);
+  }
+
+  const pts: Vec2[] = [];
+  let segStart = 0;
+  let si = 0;
+  for (let i = 0; i < n; i++) {
+    for (const off of offsets) {
+    const s = i * eff + off;
+    while (si < segs.length - 1 && s >= segStart + segs[si].len) segStart += segs[si++].len;
+    const seg = segs[si];
+    const t = s - segStart;
+    let px: number, py: number, nx: number, ny: number;
+    // On a corner arc the inward offset shrinks the local radius; past
+    // the radius itself the outline would fold through the corner, so
+    // the displacement is limited there. Flat runs are unconstrained.
+    let maxD = Infinity;
+    if (seg.kind === 'line') {
+      px = seg.px + seg.tx * t;
+      py = seg.py + seg.ty * t;
+      // CCW traversal: interior on the left, outward normal on the right.
+      nx = seg.ty;
+      ny = -seg.tx;
+    } else {
+      const a = ((seg.a0 + (90 * t) / seg.len) * Math.PI) / 180;
+      nx = Math.cos(a);
+      ny = Math.sin(a);
+      px = seg.cx + r * nx;
+      py = seg.cy + r * ny;
+      maxD = r * 0.6;
+    }
+    const d = Math.min(depth(off, eff), maxD);
+    pts.push([px - nx * d, py - ny * d]);
+    }
+  }
+  return pts;
+}
+
+function toTriMesh(m: Manifold): TriMesh {
+  const mesh = m.getMesh();
+  const stride = mesh.numProp;
+  const nVerts = mesh.vertProperties.length / stride;
+  const positions = new Float32Array(nVerts * 3);
+  for (let i = 0; i < nVerts; i++) {
+    positions[i * 3] = mesh.vertProperties[i * stride];
+    positions[i * 3 + 1] = mesh.vertProperties[i * stride + 1];
+    positions[i * 3 + 2] = mesh.vertProperties[i * stride + 2];
+  }
+  return { positions, indices: new Uint32Array(mesh.triVerts) };
+}
+
+/**
+ * Build the organizer. Coordinate system: x = width, y = depth (y=0 is the
+ * front face, where the lid slides in), z = up. Box sits on z=0.
+ *
+ * Sliding-lid construction, side view (front is on the left):
+ *
+ *         rim (left/right/back walls only)
+ *        ┌────────────────────────────┐ ← z = height
+ *   lid →│ ═══════════════════╗       │
+ *        ├───────────╥────────╫───────┤ ← z = grooveZ (front wall top,
+ *        │           ║divider ║  wall │    divider top, groove bottom)
+ *        │           ║        ║       │
+ *        ├───────────╨────────╨───────┤ ← z = floor
+ *        └────────────────────────────┘
+ *
+ * The groove is cut `g` deep into the left/right/back walls; the lid is a
+ * plate that slides in from the front and rests on the front wall and the
+ * dividers. Everything prints upright with no supports.
+ */
+export function build(p: Params): BuildResult {
+  const d = derive(p);
+  const { width: W, depth: D, height: H, wall, cornerR } = p;
+  const { innerR, g, grooveH, grooveZ } = d;
+  const eps = 0.01;
+  // Shared with `derive`: the lid's top chamfer is one of the two faces
+  // that bound the lid gap, so both sides must agree on its size.
+  const CH = CHAMFER;
+  const trash: Manifold[] = [];
+  const keep = (m: Manifold) => (trash.push(m), m);
+
+  let box = keep(extrudeZ(roundedRect(0, 0, W, D, [cornerR, cornerR, cornerR, cornerR]), 0, H));
+
+  // Outer-wall pattern: carved into the skin between patternZ0 and
+  // patternZ1, never changing the outer envelope or the inner cavity.
+  const de = d.patternDepthEff;
+  if (p.pattern !== 'none' && d.patternZ1 - d.patternZ0 >= 6 && de > 0.05) {
+    const outerPoly = roundedRect(0, 0, W, D, [cornerR, cornerR, cornerR, cornerR]);
+    const { patternZ0: z0, patternZ1: z1 } = d;
+    // Groove width for slat/band patterns: a third of the pitch, but never
+    // so wide that neighbouring grooves merge into one continuous cut.
+    const gw = Math.min(1.6, Math.max(0.4, p.patternPitch * 0.35), p.patternPitch * 0.6);
+    if (p.pattern === 'bands') {
+      // Horizontal grooves: thin rings of the wall skin, removed at
+      // regular heights.
+      const rr = Math.max(cornerR - de, 0);
+      const inset = roundedRect(de, de, W - de, D - de, [rr, rr, rr, rr]);
+      // Each band is deepest at its floor and fades back to the wall at its
+      // ceiling, so the ceiling is a 45-degree slope rather than a flat
+      // overhang. Reads as a shadow gap and needs no support. The band is
+      // at least as tall as it is deep, or the slope would be steeper.
+      const bandH = Math.max(gw, de);
+      let rings: Manifold | null = null;
+      for (let zc = z0 + p.patternPitch / 2; zc + bandH / 2 <= z1; zc += p.patternPitch) {
+        const lo = zc - bandH / 2;
+        const hi = zc + bandH / 2;
+        const slab = keep(extrudeZ(outerPoly, lo, hi));
+        const ring = keep(slab.subtract(keep(loft(inset, lo, outerPoly, hi))));
+        rings = rings ? keep(rings.add(ring)) : ring;
+      }
+      if (rings) box = keep(box.subtract(rings));
+    } else {
+      // Vertical grooves: the wall skin between the plain outline and the
+      // displaced outline is removed in one boolean.
+      const profile =
+        p.pattern === 'flutes'
+          ? (s: number, eff: number) => de * 0.5 * (1 - Math.cos((2 * Math.PI * s) / eff))
+          : (s: number) => (s < gw ? de * 0.5 * (1 - Math.cos((2 * Math.PI * s) / gw)) : 0);
+      // The cutting solid must never touch zero thickness. At the top of a
+      // flute the profile depth is exactly 0, so an un-inset outline would
+      // land exactly on the wall surface: the cut degenerates to zero
+      // volume there and the boolean leaves coplanar duplicate faces, which
+      // z-fight and tear the grooves into fragments. Sinking the whole
+      // pattern by SKIN keeps every cut solid, and lifting the outer face
+      // OUT clear of the wall keeps it from being coplanar either.
+      const SKIN = 0.06;
+      const OUT = 1;
+      const featW = p.pattern === 'flutes' ? undefined : gw;
+      const wavy = displacedOutline(
+        0, 0, W, D, cornerR, p.patternPitch,
+        (s, eff) => SKIN + profile(s, eff),
+        featW,
+      );
+      // The outer face is a plain offset rectangle: it is a constant offset,
+      // so it needs no per-groove sampling, and keeping it coarse keeps the
+      // boolean cheap. OUT puts it clear of the wall, so it is never
+      // coincident with `wavy` however shallow the pattern is.
+      const sr = cornerR + OUT;
+      const shell = roundedRect(-OUT, -OUT, W + OUT, D + OUT, [sr, sr, sr, sr]);
+      // At a zero bottom margin the cut's floor would land exactly on the
+      // box's floor. Coplanar boundaries are the same trap as a zero-volume
+      // cut: the boolean can leave duplicate faces on the build-plate
+      // surface. Starting the cut below the plate keeps it a clean crossing.
+      const cz0 = z0 <= 1e-6 ? -1 : z0;
+      let cut = keep(
+        keep(extrudeZ(shell, cz0, z1)).subtract(keep(extrudeZ(wavy, cz0 - 1, z1 + 1))),
+      );
+      // Every groove would otherwise end in a flat ceiling at the top of
+      // the band — a horizontal overhang needing support. Clipping the cut
+      // against a boundary that closes in over the last `ramp` of height
+      // fades each groove out at 45 degrees instead.
+      const ramp = de + SKIN;
+      const ri = Math.max(cornerR - ramp, 0);
+      const insetOutline = roundedRect(
+        ramp, ramp, W - ramp, D - ramp, [ri, ri, ri, ri],
+      );
+      // Carried on past the wall surface (to `shell`, OUT beyond it) so the
+      // boundary is exactly flush at z1 rather than approaching it: ending
+      // at the surface itself leaves a micron-thin flat ledge on every
+      // groove. The slope stays 45 degrees throughout.
+      cut = keep(cut.subtract(keep(
+        loft(insetOutline, z1 - ramp, shell, z1 + OUT),
+      )));
+      // The groove floors face upward, so the bottom of the band needs no
+      // ramp to print — but left square it is a hard horizontal edge where
+      // the grooves begin, and a hard edge on an otherwise textured wall is
+      // exactly the kind of line the texture is there to avoid. Mirroring
+      // the top fade brings each groove in from nothing over the same
+      // 45-degree run, so the band has no crisp edge at either end. Only
+      // when there is a margin to fade within: at a zero bottom margin the
+      // pattern runs off the build plate at full depth, and fading there
+      // would just make the first layers plain.
+      if (z0 > 1e-6) {
+        cut = keep(cut.subtract(keep(
+          loft(shell, z0 - OUT, insetOutline, z0 + ramp),
+        )));
+      }
+      box = keep(box.subtract(cut));
+    }
+  }
+
+  // Slot pockets. Their rounded corners echo the outer radius.
+  const pocketR = Math.min(
+    Math.max(innerR, 1),
+    d.slotW / 2 - 0.2,
+    d.slotD / 2 - 0.2,
+  );
+  for (let i = 0; i < p.cols; i++) {
+    for (let j = 0; j < p.rows; j++) {
+      const x0 = wall + i * (d.slotW + p.divider);
+      const y0 = wall + j * (d.slotD + p.divider);
+      const pocket = keep(extrudeZ(
+        roundedRect(x0, y0, x0 + d.slotW, y0 + d.slotD, [pocketR, pocketR, pocketR, pocketR]),
+        p.floor,
+        H + eps,
+      ));
+      box = keep(box.subtract(pocket));
+      // Ease the pocket's rim. With a lid the cavity opening is chamfered
+      // instead, further down.
+      if (!d.lidOn && CH > 0) {
+        const lip = roundedRect(
+          x0 - CH, y0 - CH, x0 + d.slotW + CH, y0 + d.slotD + CH,
+          [pocketR + CH, pocketR + CH, pocketR + CH, pocketR + CH],
+        );
+        box = keep(box.subtract(keep(loft(
+          roundedRect(x0, y0, x0 + d.slotW, y0 + d.slotD, [pocketR, pocketR, pocketR, pocketR]),
+          H - CH, lip, H + eps,
+        ))));
+      }
+    }
+  }
+
+  let lid: TriMesh | null = null;
+  if (d.lidOn) {
+    // Trim dividers down to the groove bottom so the lid can pass over them.
+    const cavity = keep(extrudeZ(
+      roundedRect(wall, wall, W - wall, D - wall, [0, 0, innerR, innerR]),
+      grooveZ,
+      H + eps,
+    ));
+    box = keep(box.subtract(cavity));
+
+    // The lid sits inset from the outer surface by (wall - g), so this
+    // radius keeps its edge concentric with the outer corner. It applies to
+    // all four corners: rounding only the back ones leaves the lid's front
+    // corners square against a rounded box, which is glaring at a large
+    // corner radius.
+    const lidR = innerR + g;
+
+    // Groove band: the cavity widened by g into left/right/back walls, and
+    // extended past y=0 so it opens at the front. The front corners stay
+    // square on purpose — rounding them would narrow the mouth below the
+    // lid's own width, so the lid could never be inserted at all. Nothing
+    // shows: the outer wall has already curved away at those corners, so
+    // the square corner sits outside the box.
+    const groovePoly = roundedRect(
+      wall - g, -1, W - wall + g, D - wall + g,
+      [0, 0, lidR, lidR],
+    );
+    // The groove's ceiling is a ramp spanning the engagement horizontally
+    // and rising by the same amount, so it is exactly 45 degrees and leaves
+    // no flat ledge anywhere — the whole overhang is self-supporting. Its
+    // height is where the lid gap enters the geometry: `derive` places
+    // `bandTop` so this ramp sits the requested distance above the lid's
+    // parallel top chamfer. Lowering it thickens the rim downward and
+    // shortens the groove; nothing else in the section moves.
+    const rise = g;
+    const bandTop = grooveZ + grooveH;
+    const grooveTop = roundedRect(
+      wall, -1 + g, W - wall, D - wall,
+      [0, 0, lidR - g, lidR - g],
+    );
+    const groove = keep(keep(extrudeZ(groovePoly, grooveZ, bandTop - rise))
+      .add(keep(loft(groovePoly, bandTop - rise, grooveTop, bandTop))));
+    box = keep(box.subtract(groove));
+
+    const cavityOutline = roundedRect(
+      wall, wall, W - wall, D - wall, [0, 0, innerR, innerR],
+    );
+    // Open the front above the groove: lower the front wall (and the rim
+    // over it) to groove level so the lid can slide in. The cut runs the
+    // full width rather than stopping at the groove's edge — stopping
+    // short leaves the outer skin of the wall standing at the rounded
+    // corners as a thin sharp spike that would snap off in use.
+    // The rim has to end on the straight run of the wall, past the corner
+    // arc. Ending it within the arc leaves the rim feathering to zero
+    // thickness where the outer curve meets the inner wall — the sharp
+    // splinter you get otherwise. And the end itself is a 45-degree ramp
+    // rather than a blunt vertical face, so there is no hard edge there.
+    const frontDepth = d.frontDepth;
+    const rampBack = H - grooveZ;
+    const frontCut = keep(loft(
+      roundedRect(-1, -1, W + 1, frontDepth, [0, 0, 0, 0]),
+      grooveZ,
+      roundedRect(-1, -1, W + 1, frontDepth + rampBack, [0, 0, 0, 0]),
+      H + eps,
+    ));
+    box = keep(box.subtract(frontCut));
+
+    // The lid: the groove outline inset by the clearance, generated flat on
+    // z=0 for printing.
+    const clr = p.clearance;
+    const lidPoly = roundedRect(
+      wall - g + clr, 0, W - wall + g - clr, D - wall + g - clr,
+      [lidR, lidR, lidR, lidR],
+    );
+    // Ease the rim's inner edge, around the opening you reach into.
+    if (CH > 0) {
+      const flare = roundedRect(
+        wall - CH, wall - CH, W - wall + CH, D - wall + CH,
+        [innerR + CH, innerR + CH, innerR + CH, innerR + CH],
+      );
+      box = keep(box.subtract(keep(loft(cavityOutline, H - CH, flare, H + eps))));
+    }
+
+    let lidM = keep(extrudeZ(lidPoly, 0, p.lidT));
+    // Ease the lid's top edge so it is not sharp in the hand.
+    if (CH > 0 && p.lidT > CH * 2) {
+      const lidTop = roundedRect(
+        wall - g + clr + CH, CH, W - wall + g - clr - CH, D - wall + g - clr - CH,
+        [lidR - CH, lidR - CH, lidR - CH, lidR - CH],
+      );
+      const tool = keep(keep(extrudeZ(lidPoly, -eps, p.lidT - CH))
+        .add(keep(loft(lidPoly, p.lidT - CH, lidTop, p.lidT))));
+      lidM = keep(lidM.intersect(tool));
+    }
+
+    // Finger scoop: a shallow capsule-shaped dip near the front edge. Every
+    // dimension scales with the lid. A fixed 8 mm capsule sitting 9 mm back
+    // from the front is fine on a 140 mm box and cuts a 10 mm one clean in
+    // half, since the capsule would be wider than the lid and centred past
+    // its back edge.
+    const scoopR = Math.min(8, Math.max(1.5, d.lidL * 0.3));
+    const scoopY = Math.min(9, d.lidL * 0.35);
+    const scoopDepth = Math.min(p.lidT * 0.45, 1.2, scoopR * 0.5);
+    // The capsule spans scoopLen + 2 * scoopR overall and has to leave lid
+    // either side of it. Zero length is a valid outcome: the capsule
+    // degenerates to a single sphere, which reads as a round dimple.
+    const scoopLen = Math.max(0, Math.min(d.lidW * 0.5, d.lidW - 2 * scoopR - 2));
+    // A capsule is convex, so its convex hull is exact and one hull call
+    // builds it. Stacking the cross-sections the dip actually passes
+    // through — a stadium at each height — and hulling them beats unioning
+    // a cylinder with two spheres on every count that matters here:
+    //   - resolution across the dip and around its rounded ends are set
+    //     independently, instead of the ends being tied to a sphere's
+    //     segment count, which costs quadratic triangles and so had to be
+    //     left coarse enough to stipple visibly,
+    //   - there is no tangency seam where a sphere meets a cylinder, which
+    //     is where near-degenerate slivers were coming from,
+    //   - only the shallow cap that breaks the surface gets built at all,
+    //     rather than a whole capsule of which most is discarded.
+    // Levels are spaced by angle, not by height, so the chords are even:
+    // equal height steps bunch up at the rim and stretch across the flat
+    // bottom of the trough, which is exactly where facets show.
+    const zc = p.lidT - scoopDepth + scoopR;
+    const thetaMax = Math.acos(Math.max(-1, Math.min(1, (scoopR - scoopDepth) / scoopR)));
+    const levels = Math.max(8, Math.min(160, Math.ceil((scoopR * thetaMax) / 0.06)));
+    const stadium = (w: number, z: number) => {
+      const half = scoopLen / 2 + w;
+      return keep(extrudeZ(roundedRect(-half, -w, half, w, [w, w, w, w]), z, z + 0.002));
+    };
+    const slabs: Manifold[] = [];
+    for (let i = 0; i <= levels; i++) {
+      const th = (thetaMax * i) / levels;
+      // The lowest level is a line, not an area; give it just enough width
+      // to be a solid so the hull has something to work with.
+      const w = Math.max(0.01, scoopR * Math.sin(th));
+      slabs.push(stadium(w, zc - scoopR * Math.cos(th)));
+    }
+    // Carried above the lid so the dip opens through the top face instead of
+    // being capped by the hull's own ceiling.
+    slabs.push(stadium(scoopR * Math.sin(thetaMax), p.lidT + 1));
+    const scoop = keep(M.Manifold.hull(slabs).translate([W / 2, scoopY, 0]));
+    lidM = keep(lidM.subtract(scoop));
+
+    lid = toTriMesh(lidM);
+  }
+
+  // Ease the outer top edge — the rim you actually grip. Applied last so it
+  // catches the final silhouette. The front lip sits lower than H, so this
+  // tool leaves it untouched.
+  if (CH > 0) {
+    const outerFull = roundedRect(0, 0, W, D, [cornerR, cornerR, cornerR, cornerR]);
+    const tr = Math.max(cornerR - CH, 0);
+    const outerTop = roundedRect(CH, CH, W - CH, D - CH, [tr, tr, tr, tr]);
+    const tool = keep(keep(extrudeZ(outerFull, -eps, H - CH))
+      .add(keep(loft(outerFull, H - CH, outerTop, H))));
+    box = keep(box.intersect(tool));
+  }
+
+  const boxMesh = toTriMesh(box);
+  for (const m of trash) m.delete();
+  return { box: boxMesh, lid, derived: d };
+}

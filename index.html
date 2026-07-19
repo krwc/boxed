@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Boxed — japandi organizers for 3D printing</title>
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect x='10' y='25' width='80' height='55' rx='10' fill='%23b08968'/><rect x='18' y='12' width='64' height='10' rx='5' fill='%238a9b8e'/></svg>" />
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <div id="app">
+      <aside id="panel">
+        <header>
+          <h1>Boxed</h1>
+          <p class="tag">Japandi organizers, ready for your printer</p>
+        </header>
+        <div id="controls"></div>
+        <section class="group" id="export-group">
+          <h2>Export</h2>
+          <button id="dl-box" class="btn primary">Download box · STL</button>
+          <button id="dl-lid" class="btn">Download lid · STL</button>
+          <button id="reset" class="btn subtle">Reset to defaults</button>
+          <p class="note" id="info"></p>
+          <p class="note">
+            Settings are kept in the page address, so a reload keeps your
+            work and the link reproduces this exact design on any machine.
+          </p>
+          <p class="note">
+            Prints upright without supports. Wall and divider values are
+            multiples of a 0.4&nbsp;mm nozzle by default.
+            <strong>Side clearance</strong> sets how freely the lid slides —
+            raise it 0.05&nbsp;mm if it binds. <strong>Vertical play</strong>
+            sets how firmly the groove grips: too much and the lid rattles
+            and can slide open on its own, too little and it jams. Either
+            can be tuned by reprinting the lid alone.
+          </p>
+          <div id="warnings"></div>
+        </section>
+      </aside>
+      <main id="viewport">
+        <div id="loading">Shaping the wood…</div>
+      </main>
+    </div>
+    <script>
+      // Surface startup failures instead of hanging on the loading screen.
+      window.addEventListener('error', (e) => {
+        const el = document.getElementById('loading');
+        if (el && !el.classList.contains('done')) {
+          el.textContent = `Failed to start: ${e.message || e.error}`;
+        }
+      });
+      window.addEventListener('unhandledrejection', (e) => {
+        const el = document.getElementById('loading');
+        if (el && !el.classList.contains('done')) {
+          el.textContent = `Failed to start: ${e.reason}`;
+        }
+      });
+    </script>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

@@ -1,0 +1,33 @@
+# TrueNAS SCALE 25.10 (Goldeye) custom app.
+#
+# Apps -> Discover Apps -> Custom App -> switch to the YAML editor, paste
+# this, and adjust the two things marked below.
+#
+# Both mounts are read-only: the container never writes, and a redeploy is
+# just replacing files on the host.
+services:
+  boxed:
+    image: nginx:1.27-alpine
+    container_name: boxed
+    restart: unless-stopped
+    ports:
+      # CHANGE ME if 8088 is taken. Left side is the port on the NAS.
+      - "8088:80"
+    volumes:
+      # CHANGE ME: /mnt/<pool>/apps/boxed to match your pool name.
+      - /mnt/tank/apps/boxed/site:/usr/share/nginx/html:ro
+      - /mnt/tank/apps/boxed/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    healthcheck:
+      # 127.0.0.1, not localhost. The container's /etc/hosts maps localhost
+      # to both 127.0.0.1 and ::1, BusyBox wget tries the IPv6 address
+      # first, and nginx's `listen 80` binds 0.0.0.0 only — so the check
+      # fails with "connection refused" against a server that is serving
+      # perfectly well. TrueNAS reads container health to decide app state,
+      # so the app then sits on "Deploying" forever while the site works.
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1/index.html"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      # nginx is up in well under a second, but without this the checks
+      # during startup count toward `retries`.
+      start_period: 10s
