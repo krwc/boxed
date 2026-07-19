@@ -16,6 +16,24 @@ npm run dev     # then open the printed localhost URL
 `npm run build` produces a wholly static `dist/` — about 1.1 MB, 365 KB over
 the wire. There is no server side, so any static host will do.
 
+The build uses a **relative asset base** (`base: './'` in `vite.config.ts`),
+so the same `dist/` runs from any path — the root of a container, or the
+`/<repo>/` subpath a GitHub Pages project site is served from. An absolute
+base could only be correct for one of the two. This is only safe because the
+app is a single page whose state lives in the URL hash, so there is no
+client-side routing for a relative base to confuse.
+
+### GitHub Pages
+
+`.github/workflows/pages.yml` builds and publishes on every push to `main`.
+It needs **Settings → Pages → Source: GitHub Actions** set once, by hand;
+until then the deploy step fails because there is no Pages site to deploy to.
+
+Note that Pages on a **private** repository requires a paid GitHub plan. On
+the free plan the repository has to be public for Pages to serve it.
+
+### TrueNAS SCALE
+
 `deploy/` holds a config for TrueNAS SCALE 25.10 (Goldeye), which runs Docker
 natively:
 
