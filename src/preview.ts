@@ -79,8 +79,13 @@ export class Preview {
     this.key.position.copy(this.keyDir);
     this.key.castShadow = true;
     this.key.shadow.mapSize.set(2048, 2048);
-    this.key.shadow.bias = -0.0005;
-    this.key.shadow.normalBias = 0.4;
+    // Both biases exist to stop a surface shadowing itself, and both do it
+    // by moving the shadow away from the surface — too much and the shadow
+    // detaches from the contact line, leaving a lit seam in every crease.
+    // `fit` tightens the shadow camera's depth range around the model, which
+    // buys enough precision that these can stay small. normalBias is set
+    // there too, since it is in world units and has to track the box size.
+    this.key.shadow.bias = -0.00005;
     this.key.shadow.radius = 3;
     this.scene.add(this.key);
     this.scene.add(this.key.target);
@@ -215,10 +220,22 @@ export class Preview {
     s.right = pad;
     s.top = pad;
     s.bottom = -pad;
-    s.near = 0.5;
-    s.far = radius * 8;
+    // Fit the shadow depth range to the model too. At 0.5..radius*8 the map
+    // covered 598 mm for content occupying 150, and the resulting depth
+    // precision needed biases large enough to push the shadow off the
+    // contact line — which is what left a lit band along every crease where
+    // a pocket floor meets its wall.
+    const lightDist = radius * 3;
+    s.near = Math.max(0.1, lightDist - radius * 1.4);
+    s.far = lightDist + radius * 1.4;
     s.updateProjectionMatrix();
-    this.key.position.copy(this.keyDir).multiplyScalar(radius * 3).add(center);
+    // With the range tight the biases can come right down. normalBias is in
+    // world units, so it is expressed as a fraction of a shadow texel to
+    // hold across box sizes: a fixed 0.4 mm was over four texels here and
+    // detached the shadow by a fifth of a wall thickness.
+    const texel = (2 * pad) / this.key.shadow.mapSize.x;
+    this.key.shadow.normalBias = texel * 0.25;
+    this.key.position.copy(this.keyDir).multiplyScalar(lightDist).add(center);
     this.key.target.position.copy(center);
     this.key.target.updateMatrixWorld();
 
