@@ -158,7 +158,12 @@ export class Preview {
     // pins a laptop's GPU for no benefit. Anything that changes the image
     // calls `invalidate()`; damped orbiting keeps firing `change` until it
     // settles, so motion stays smooth.
-    this.controls.addEventListener('change', () => this.invalidate());
+    this.controls.addEventListener('change', () => {
+      // Orbiting and dollying both change the camera distance, and the depth
+      // range is derived from it — see `updateClip`.
+      this.updateClip();
+      this.invalidate();
+    });
     this.renderer.setAnimationLoop(() => {
       if (!this.dirty) return;
       this.dirty = false;
@@ -217,17 +222,53 @@ export class Preview {
     this.key.target.position.copy(center);
     this.key.target.updateMatrixWorld();
 
+    this.updateClip();
+
     // AO reach scales with the box, so a 40 mm tray and a 300 mm one get
     // the same look rather than the same absolute radius in millimetres.
+    const aoRadius = radius * 0.22;
     this.ao.updateGtaoMaterial({
-      radius: radius * 0.22,
+      radius: aoRadius,
       distanceExponent: 1,
-      thickness: radius * 0.5,
+      // A sample only occludes if it is within `thickness` of the shaded
+      // point in view-space depth, so this is really "how far behind a
+      // surface may something be and still darken it". Set larger than the
+      // sampling radius — it used to be 2.3x — and the far side of the box
+      // shades the near side and every silhouette grows a dark halo, which
+      // is the light leaking. Below the radius it stays local.
+      thickness: aoRadius * 0.35,
       scale: 1.1,
-      samples: 16,
+      // The preview only draws when something changes, so it can afford
+      // more rays than a per-frame budget would allow. Halves the noise the
+      // denoiser has to smooth over, and denoising is itself a source of
+      // bleeding across edges.
+      samples: 32,
       distanceFallOff: 1,
       screenSpaceRadius: false,
     });
+  }
+
+  /** Fit the depth range to the model.
+   *
+   *  A perspective depth buffer spends its precision near the near plane, so
+   *  a 1..3000 range with the model sitting out at 197..347 left the depth
+   *  values there almost flat. GTAO reconstructs view-space position from
+   *  depth, so it was reading neighbouring pixels as near-coplanar and
+   *  occluding them against each other — noise and leaking, independent of
+   *  any AO parameter. Tightening the range to roughly 4:1 fixes the input
+   *  rather than tuning around the symptom.
+   *
+   *  Recomputed from the live camera distance rather than only on fit, so
+   *  zooming in keeps both the precision and the model out of the near
+   *  plane. */
+  private updateClip(): void {
+    const { w, d, h } = this.lastSize;
+    if (w <= 0) return;
+    const radius = 0.5 * Math.hypot(w, d, h);
+    const dist = this.camera.position.distanceTo(this.controls.target);
+    this.camera.near = Math.max(radius * 0.01, dist - radius * 1.6);
+    this.camera.far = dist + radius * 4;
+    this.camera.updateProjectionMatrix();
   }
 
   /**
