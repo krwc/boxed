@@ -136,8 +136,14 @@ export class Preview {
       lastW = w;
       lastH = h;
       this.renderer.setSize(w, h);
+      // This already resizes every pass, and it does so in *device* pixels:
+      // EffectComposer multiplies by the pixel ratio before passing the size
+      // down. Calling `ao.setSize(w, h)` afterwards would look harmless and
+      // is not — it overwrites the pass's buffers with the CSS size, so on a
+      // 2x display the occlusion, normal and denoise targets end up at half
+      // linear resolution, a quarter of the pixels, and the upsampled result
+      // is visibly blocky.
       this.composer.setSize(w, h);
-      this.ao.setSize(w, h);
       this.camera.aspect = w / h;
       this.camera.updateProjectionMatrix();
       this.fit();

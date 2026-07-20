@@ -220,6 +220,14 @@ the rim and stretch across the flat bottom of the trough, which is exactly
 where facets show. The result holds a mean facet angle of 0.7 degrees at any
 box size, where the old construction degraded as the scoop got wider.
 
+`EffectComposer.setSize` **already resizes every pass**, and it does so in
+device pixels — it multiplies by the renderer's pixel ratio before passing
+the size down. Calling a pass's own `setSize` afterwards looks like belt and
+braces and is the opposite: it overwrites the pass's buffers with the CSS
+size. That was leaving the ambient occlusion, normal and denoise targets at
+half linear resolution on a 2x display — a quarter of the pixels — and the
+upsampled occlusion was visibly blocky.
+
 Vertical patterns are sampled **period-locked**: every repeat uses the same
 set of offsets along the perimeter. Marching at a fixed step instead lets
 the sample phase drift against the pattern period, so some grooves land on
