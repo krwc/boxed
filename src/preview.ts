@@ -226,7 +226,15 @@ export class Preview {
 
     // AO reach scales with the box, so a 40 mm tray and a 300 mm one get
     // the same look rather than the same absolute radius in millimetres.
-    const aoRadius = radius * 0.22;
+    //
+    // The fraction has to be judged against the features the occlusion is
+    // meant to describe, not against the box. At 0.22 this was 16 mm on a
+    // box with 2 mm walls and 38 mm slots: occlusion reached almost half a
+    // slot out from every crease, so instead of a contact shadow sitting in
+    // the corner there was a broad wash beside it, reading as though the
+    // shading were misaligned with the geometry. 0.06 keeps the reach at
+    // roughly an eighth of a slot at any box size, which tracks the corner.
+    const aoRadius = radius * 0.06;
     this.ao.updateGtaoMaterial({
       radius: aoRadius,
       distanceExponent: 1,
@@ -236,8 +244,8 @@ export class Preview {
       // sampling radius — it used to be 2.3x — and the far side of the box
       // shades the near side and every silhouette grows a dark halo, which
       // is the light leaking. Below the radius it stays local.
-      thickness: aoRadius * 0.35,
-      scale: 1.1,
+      thickness: aoRadius * 0.5,
+      scale: 1.0,
       // The preview only draws when something changes, so it can afford
       // more rays than a per-frame budget would allow. Halves the noise the
       // denoiser has to smooth over, and denoising is itself a source of
