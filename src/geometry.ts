@@ -1,6 +1,6 @@
 import Module from 'manifold-3d';
-import type { ManifoldToplevel, Manifold, Vec2 } from 'manifold-3d';
-import { CHAMFER, derive, type Params, type Derived } from './params';
+import type { ManifoldToplevel, Manifold, Vec2, Vec3 } from 'manifold-3d';
+import { CHAMFER, derive, type FloorEdge, type Params, type Derived } from './params';
 
 let M: ManifoldToplevel;
 
@@ -37,9 +37,14 @@ function roundedRect(
   // corner is not drawn with the same dozen chords as a small one. A fixed
   // count makes big radii visibly faceted; the target here is a 0.25 mm
   // chord, which puts the flats far below what a nozzle can resolve.
+  // The ceiling has to clear an oval's end, which is a quarter circle of
+  // half the box: at the old 48 that came out as 1.3 mm chords, well short
+  // of a curve the eye reads as round. It cannot go much past 96 either —
+  // the outline sets the cost of every boolean that touches it, and an oval
+  // runs them at full length rather than only round four small corners.
   if (seg === undefined) {
     const rMax = Math.max(...r);
-    seg = Math.max(12, Math.min(48, Math.ceil((Math.PI / 2) * rMax / 0.4)));
+    seg = Math.max(12, Math.min(96, Math.ceil((Math.PI / 2) * rMax / 0.4)));
   }
   const pts: Vec2[] = [];
   // Corner centers, start angles, and the sharp-corner point,
@@ -60,7 +65,21 @@ function roundedRect(
       pts.push([cx + cr * Math.cos(a), cy + cr * Math.sin(a)]);
     }
   }
-  return pts;
+  // At the largest radius the two arcs on a side meet, and the straight run
+  // between them collapses to the 1e-4 the clamp left behind. A sliver that
+  // short is below what the triangulator can resolve reliably, so it is
+  // dropped rather than left to become a degenerate face. The threshold is
+  // a micron: far under a nozzle, far over the clamp.
+  const out: Vec2[] = [];
+  for (const q of pts) {
+    const prev = out[out.length - 1];
+    if (prev && Math.hypot(q[0] - prev[0], q[1] - prev[1]) < 1e-3) continue;
+    out.push(q);
+  }
+  while (out.length > 3 && Math.hypot(out[0][0] - out[out.length - 1][0], out[0][1] - out[out.length - 1][1]) < 1e-3) {
+    out.pop();
+  }
+  return out;
 }
 
 function extrudeZ(poly: Vec2[], z0: number, z1: number): Manifold {
@@ -81,6 +100,76 @@ function loft(bottom: Vec2[], z0: number, top: Vec2[], z1: number): Manifold {
   a.delete();
   b.delete();
   return h;
+}
+
+/** An outline as a function of how far it has been pulled in from its
+ *  nominal position. Negative pushes it back out. */
+type Inset = (by: number) => Vec2[];
+
+/**
+ * A prism over `at(0)` from z0 to z1, with its bottom edge eased: the
+ * cross-section at height t above z0 is the outline pulled in by an amount
+ * that runs from `r` at the floor to zero at z0 + r.
+ *
+ * Both profiles pull in at a non-increasing rate and every cross-section is
+ * a convex rounded rectangle. Above the ease the outline stops changing, so
+ * the whole solid — ease and straight wall together — is convex, and one
+ * hull over the sampled rings plus the top reproduces it exactly: no stack
+ * of lofts, no union seams between them. The hull takes raw points, so the
+ * rings never have to be built as solids first.
+ */
+function easedPrism(at: Inset, z0: number, z1: number, r: number, kind: FloorEdge): Manifold {
+  if (kind === 'none' || r <= 1e-6) return extrudeZ(at(0), z0, z1);
+  /** [height above z0, how far the outline is pulled in there] */
+  const rings: Array<[number, number]> = [];
+  if (kind === 'chamfer') {
+    rings.push([0, r], [r, 0]);
+  } else {
+    // Spaced by angle around the quarter-round rather than by height: equal
+    // height steps bunch up at the floor, where the profile is nearly
+    // horizontal, and stretch out where it turns vertical — which is
+    // exactly where the facets would show.
+    //
+    // Each ring costs a full ring of triangles around the slot, so this is
+    // the more expensive of the two resolutions and the one that buys less:
+    // a 1.5 mm fillet at a 0.5 mm chord deviates from the true arc by
+    // 0.013 mm, some thirty times under what a nozzle lays down.
+    const n = Math.max(4, Math.min(24, Math.ceil(((Math.PI / 2) * r) / 0.5)));
+    for (let i = 0; i <= n; i++) {
+      const a = (Math.PI / 2) * (i / n);
+      rings.push([r * (1 - Math.cos(a)), r * (1 - Math.sin(a))]);
+    }
+  }
+  const pts: Vec3[] = [];
+  for (const [t, by] of rings) for (const [x, y] of at(by)) pts.push([x, y, z0 + t]);
+  for (const [x, y] of at(0)) pts.push([x, y, z1]);
+  return M.Manifold.hull(pts);
+}
+
+/** Distance from a point to an axis-aligned rectangle; zero inside it. */
+function distToRect(px: number, py: number, x0: number, y0: number, x1: number, y1: number): number {
+  return Math.hypot(Math.max(x0 - px, 0, px - x1), Math.max(y0 - py, 0, py - y1));
+}
+
+/**
+ * Whether rounded rectangle `a` sits entirely inside rounded rectangle `b`.
+ * A rounded rectangle is its core rectangle — the bounds pulled in by the
+ * radius — grown by that radius, so `a` fits inside `b` exactly when every
+ * corner of a's core stays within `b.r - a.r` of b's core.
+ */
+function rrInside(
+  ax0: number, ay0: number, ax1: number, ay1: number, ar: number,
+  bx0: number, by0: number, bx1: number, by1: number, br: number,
+): boolean {
+  const slack = br - ar;
+  if (slack < 0) return false;
+  const corners: Vec2[] = [
+    [ax0 + ar, ay0 + ar], [ax1 - ar, ay0 + ar],
+    [ax1 - ar, ay1 - ar], [ax0 + ar, ay1 - ar],
+  ];
+  return corners.every(
+    ([px, py]) => distToRect(px, py, bx0 + br, by0 + br, bx1 - br, by1 - br) <= slack + 1e-9,
+  );
 }
 
 /**
@@ -202,7 +291,24 @@ function toTriMesh(m: Manifold): TriMesh {
     positions[i * 3 + 1] = mesh.vertProperties[i * stride + 1];
     positions[i * 3 + 2] = mesh.vertProperties[i * stride + 2];
   }
-  return { positions, indices: new Uint32Array(mesh.triVerts) };
+  // Drop triangles with two corners at the same point. Booleans leave a seam
+  // of them wherever two solids were joined along a shared ring, and they are
+  // not harmless: each one contributes a second copy of a real edge, so a
+  // mesh that is watertight without them reads as non-manifold with them —
+  // and three.js derives a zero-length normal from one, which shades as a
+  // black facet. They bound no volume, so removing them cannot open a hole.
+  const src = mesh.triVerts;
+  const same = (a: number, b: number) =>
+    positions[a * 3] === positions[b * 3] &&
+    positions[a * 3 + 1] === positions[b * 3 + 1] &&
+    positions[a * 3 + 2] === positions[b * 3 + 2];
+  const kept: number[] = [];
+  for (let t = 0; t < src.length; t += 3) {
+    const [a, b, c] = [src[t], src[t + 1], src[t + 2]];
+    if (a === b || b === c || a === c || same(a, b) || same(b, c) || same(a, c)) continue;
+    kept.push(a, b, c);
+  }
+  return { positions, indices: new Uint32Array(kept) };
 }
 
 /**
@@ -226,8 +332,8 @@ function toTriMesh(m: Manifold): TriMesh {
  */
 export function build(p: Params): BuildResult {
   const d = derive(p);
-  const { width: W, depth: D, height: H, wall, cornerR } = p;
-  const { innerR, g, grooveH, grooveZ } = d;
+  const { width: W, depth: D, height: H, wall } = p;
+  const { cornerR, innerR, g, grooveH, grooveZ } = d;
   const eps = 0.01;
   // Shared with `derive`: the lid's top chamfer is one of the two faces
   // that bound the lid gap, so both sides must agree on its size.
@@ -335,33 +441,64 @@ export function build(p: Params): BuildResult {
     }
   }
 
-  // Slot pockets. Their rounded corners echo the outer radius.
+  // Slot pockets. Their rounded corners echo the outer radius — but only as
+  // far as a quarter of the slot, which leaves half of every side straight
+  // and so still reads as a rounded slot. Echoing the radius outright turns
+  // the grid into an egg carton wherever the outer corner is large next to
+  // the slot: on an oval it is half the box, and every pocket comes out
+  // circular. Where the outer corner is genuinely bigger than a pocket the
+  // clip below takes over, and the slot follows the wall exactly.
   const pocketR = Math.min(
     Math.max(innerR, 1),
-    d.slotW / 2 - 0.2,
-    d.slotD / 2 - 0.2,
+    Math.min(d.slotW, d.slotD) / 4,
   );
+  const fr = d.floorEdgeR;
+  const cavityAt: Inset = (by) =>
+    roundedRect(wall + by, wall + by, W - wall - by, D - wall - by,
+      [innerR - by, innerR - by, innerR - by, innerR - by]);
+  // Pockets are laid out on the inner *rectangle*, so wherever the inner
+  // corner is rounder than the pocket — most of all on an oval, where it is
+  // half the box — a corner pocket runs past the curved wall and opens a
+  // hole in it. Clipping the pocket to the cavity keeps the wall at a
+  // constant thickness whatever the outline, and the clipped slot follows
+  // the curve instead of ending in a straight chord.
+  //
+  // Pulling a convex outline inward distributes over intersection, so
+  // easing the pocket and the cavity separately and intersecting the two
+  // solids is the same as easing the already-clipped pocket. That matters
+  // because it means the cavity's eased solid is built once and shared,
+  // rather than a clipped outline having to be offset per pocket.
+  let cavitySolid: Manifold | null = null;
+  let cavityLip: Manifold | null = null;
   for (let i = 0; i < p.cols; i++) {
     for (let j = 0; j < p.rows; j++) {
       const x0 = wall + i * (d.slotW + p.divider);
       const y0 = wall + j * (d.slotD + p.divider);
-      const pocket = keep(extrudeZ(
-        roundedRect(x0, y0, x0 + d.slotW, y0 + d.slotD, [pocketR, pocketR, pocketR, pocketR]),
-        p.floor,
-        H + eps,
-      ));
-      box = keep(box.subtract(pocket));
+      const x1 = x0 + d.slotW;
+      const y1 = y0 + d.slotD;
+      const pocketAt: Inset = (by) =>
+        roundedRect(x0 + by, y0 + by, x1 - by, y1 - by,
+          [pocketR - by, pocketR - by, pocketR - by, pocketR - by]);
+      // Most boxes need no clipping at all — a 4 mm corner on a 2 mm wall
+      // leaves the pocket well inside the cavity — so the test pays for the
+      // boolean it skips, and a plain rectangular box comes out exactly as
+      // it did before pockets learned to follow the wall.
+      const clip = !rrInside(x0, y0, x1, y1, pocketR, wall, wall, W - wall, D - wall, innerR);
+      let cut = keep(easedPrism(pocketAt, p.floor, H + eps, fr, p.floorEdge));
+      if (clip) {
+        cavitySolid ??= keep(easedPrism(cavityAt, p.floor, H + eps, fr, p.floorEdge));
+        cut = keep(cut.intersect(cavitySolid));
+      }
+      box = keep(box.subtract(cut));
       // Ease the pocket's rim. With a lid the cavity opening is chamfered
       // instead, further down.
       if (!d.lidOn && CH > 0) {
-        const lip = roundedRect(
-          x0 - CH, y0 - CH, x0 + d.slotW + CH, y0 + d.slotD + CH,
-          [pocketR + CH, pocketR + CH, pocketR + CH, pocketR + CH],
-        );
-        box = keep(box.subtract(keep(loft(
-          roundedRect(x0, y0, x0 + d.slotW, y0 + d.slotD, [pocketR, pocketR, pocketR, pocketR]),
-          H - CH, lip, H + eps,
-        ))));
+        let lip = keep(loft(pocketAt(0), H - CH, pocketAt(-CH), H + eps));
+        if (clip) {
+          cavityLip ??= keep(loft(cavityAt(0), H - CH, cavityAt(-CH), H + eps));
+          lip = keep(lip.intersect(cavityLip));
+        }
+        box = keep(box.subtract(lip));
       }
     }
   }
@@ -442,11 +579,7 @@ export function build(p: Params): BuildResult {
     );
     // Ease the rim's inner edge, around the opening you reach into.
     if (CH > 0) {
-      const flare = roundedRect(
-        wall - CH, wall - CH, W - wall + CH, D - wall + CH,
-        [innerR + CH, innerR + CH, innerR + CH, innerR + CH],
-      );
-      box = keep(box.subtract(keep(loft(cavityOutline, H - CH, flare, H + eps))));
+      box = keep(box.subtract(keep(loft(cavityOutline, H - CH, cavityAt(-CH), H + eps))));
     }
 
     let lidM = keep(extrudeZ(lidPoly, 0, p.lidT));

@@ -1,62 +1,41 @@
-import { DEFAULTS, derive, type Params, type PatternKind } from './params';
+import { DEFAULTS, derive, type BoxShape, type FloorEdge, type Params, type PatternKind } from './params';
 import { initManifold, build, type BuildResult } from './geometry';
 import { Preview } from './preview';
 import { toBinarySTL, download } from './stl';
 import { LIMITS, clamp, loadInitial, save, fromQuery, toQuery, type NumKey } from './state';
 
-interface Ctl {
-  key: NumKey;
-  label: string;
-}
+/** The parameters offered as a fixed list of choices rather than a slider. */
+type EnumKey = 'shape' | 'pattern' | 'floorEdge';
+
+/** A group's controls are one ordered list, so a choice can sit next to the
+ *  slider it governs instead of being pinned to the top of the group. */
+type Ctl =
+  | {
+      kind: 'num';
+      key: NumKey;
+      label: string;
+      /** Hides the control when another setting has taken it over. */
+      hiddenWhen?: (p: Params) => boolean;
+    }
+  | { kind: 'enum'; key: EnumKey; label: string; options: Array<{ value: string; label: string }> };
 
 interface Group {
   title: string;
   ctls: Ctl[];
 }
 
-const GROUPS: Group[] = [
-  {
-    title: 'Size',
-    ctls: [
-      { key: 'width', label: 'Width' },
-      { key: 'depth', label: 'Depth' },
-      { key: 'height', label: 'Height' },
-    ],
-  },
-  {
-    title: 'Slots',
-    ctls: [
-      { key: 'cols', label: 'Columns' },
-      { key: 'rows', label: 'Rows' },
-    ],
-  },
-  {
-    title: 'Shell',
-    ctls: [
-      { key: 'wall', label: 'Wall' },
-      { key: 'floor', label: 'Floor' },
-      { key: 'divider', label: 'Divider' },
-      { key: 'cornerR', label: 'Corner radius' },
-    ],
-  },
-  {
-    title: 'Pattern',
-    ctls: [
-      { key: 'patternPitch', label: 'Pitch (repeat every)' },
-      { key: 'patternDepth', label: 'Depth' },
-      { key: 'patternMarginBottom', label: 'Bottom margin' },
-      { key: 'patternMarginTop', label: 'Top margin' },
-    ],
-  },
-  {
-    title: 'Sliding lid',
-    ctls: [
-      { key: 'lidT', label: 'Lid thickness' },
-      { key: 'clearance', label: 'Side clearance (per side)' },
-      { key: 'lidRecess', label: 'Lid recess (lid position)' },
-      { key: 'lidGap', label: 'Lid gap (rim to lid)' },
-    ],
-  },
+const num = (key: NumKey, label: string, hiddenWhen?: (p: Params) => boolean): Ctl =>
+  ({ kind: 'num', key, label, hiddenWhen });
+
+const SHAPES: Array<{ value: BoxShape; label: string }> = [
+  { value: 'rect', label: 'Rectangle — rounded corners' },
+  { value: 'oval', label: 'Oval — semicircular ends' },
+];
+
+const FLOOR_EDGES: Array<{ value: FloorEdge; label: string }> = [
+  { value: 'fillet', label: 'Fillet — rounded into the floor' },
+  { value: 'chamfer', label: 'Chamfer — 45° into the floor' },
+  { value: 'none', label: 'None — square corner' },
 ];
 
 const PATTERNS: Array<{ value: PatternKind; label: string }> = [
@@ -64,6 +43,53 @@ const PATTERNS: Array<{ value: PatternKind; label: string }> = [
   { value: 'slats', label: 'Slats — vertical grooves' },
   { value: 'bands', label: 'Bands — horizontal grooves' },
   { value: 'none', label: 'None — plain walls' },
+];
+
+const GROUPS: Group[] = [
+  {
+    title: 'Size',
+    ctls: [
+      { kind: 'enum', key: 'shape', label: 'Shape', options: SHAPES },
+      num('width', 'Width'),
+      num('depth', 'Depth'),
+      num('height', 'Height'),
+    ],
+  },
+  {
+    title: 'Slots',
+    ctls: [num('cols', 'Columns'), num('rows', 'Rows')],
+  },
+  {
+    title: 'Shell',
+    ctls: [
+      num('wall', 'Wall'),
+      num('floor', 'Floor'),
+      num('divider', 'Divider'),
+      // An oval sets the radius itself, so the slider would only mislead.
+      num('cornerR', 'Corner radius', (p) => p.shape === 'oval'),
+      { kind: 'enum', key: 'floorEdge', label: 'Wall-to-floor edge', options: FLOOR_EDGES },
+      num('floorEdgeR', 'Edge size', (p) => p.floorEdge === 'none'),
+    ],
+  },
+  {
+    title: 'Pattern',
+    ctls: [
+      { kind: 'enum', key: 'pattern', label: 'Style', options: PATTERNS },
+      num('patternPitch', 'Pitch (repeat every)'),
+      num('patternDepth', 'Depth'),
+      num('patternMarginBottom', 'Bottom margin'),
+      num('patternMarginTop', 'Top margin'),
+    ],
+  },
+  {
+    title: 'Sliding lid',
+    ctls: [
+      num('lidT', 'Lid thickness'),
+      num('clearance', 'Side clearance (per side)'),
+      num('lidRecess', 'Lid recess (lid position)'),
+      num('lidGap', 'Lid gap (rim to lid)'),
+    ],
+  },
 ];
 
 const params: Params = loadInitial();
@@ -75,6 +101,12 @@ const noteEls = new Map<NumKey, HTMLElement>();
 /** One per control: pushes the current `params` value back into the DOM. */
 const syncers: Array<() => void> = [];
 const syncControls = () => syncers.forEach((fn) => fn());
+
+/** Controls whose relevance depends on another setting. Kept apart from the
+ *  syncers because this runs on every rebuild, and a syncer would rewrite the
+ *  number field the user is part-way through typing into. */
+const visibility: Array<() => void> = [];
+const syncVisibility = () => visibility.forEach((fn) => fn());
 
 function buildControls(onChange: () => void): void {
   const root = $('#controls');
@@ -98,29 +130,11 @@ function buildControls(onChange: () => void): void {
       });
     }
 
-    if (group.title === 'Pattern') {
-      const wrap = document.createElement('div');
-      wrap.className = 'ctl select';
-      const select = document.createElement('select');
-      for (const opt of PATTERNS) {
-        const o = document.createElement('option');
-        o.value = opt.value;
-        o.textContent = opt.label;
-        select.appendChild(o);
-      }
-      select.value = params.pattern;
-      select.addEventListener('change', () => {
-        params.pattern = select.value as PatternKind;
-        onChange();
-      });
-      syncers.push(() => {
-        select.value = params.pattern;
-      });
-      wrap.appendChild(select);
-      section.appendChild(wrap);
-    }
-
     for (const ctl of group.ctls) {
+      if (ctl.kind === 'enum') {
+        section.appendChild(makeSelect(ctl.key, ctl.label, ctl.options, onChange));
+        continue;
+      }
       const wrap = document.createElement('div');
       wrap.className = 'ctl';
       const label = document.createElement('label');
@@ -131,9 +145,9 @@ function buildControls(onChange: () => void): void {
       const lim = LIMITS[ctl.key];
       const range = document.createElement('input');
       range.type = 'range';
-      const num = document.createElement('input');
-      num.type = 'number';
-      for (const input of [range, num]) {
+      const numInput = document.createElement('input');
+      numInput.type = 'number';
+      for (const input of [range, numInput]) {
         input.min = String(lim.min);
         input.max = String(lim.max);
         input.step = String(lim.step);
@@ -142,13 +156,13 @@ function buildControls(onChange: () => void): void {
       const apply = (raw: string) => {
         const v = clamp(ctl.key, Number(raw));
         params[ctl.key] = v;
-        range.value = num.value = String(v);
+        range.value = numInput.value = String(v);
         onChange();
       };
       range.addEventListener('input', () => apply(range.value));
-      num.addEventListener('change', () => apply(num.value));
+      numInput.addEventListener('change', () => apply(numInput.value));
       syncers.push(() => {
-        range.value = num.value = String(params[ctl.key]);
+        range.value = numInput.value = String(params[ctl.key]);
       });
       // Where a value can resolve to something other than what was asked
       // for, the outcome belongs next to the control that caused it.
@@ -156,8 +170,10 @@ function buildControls(onChange: () => void): void {
       note.className = 'note';
       note.hidden = true;
       noteEls.set(ctl.key, note);
-      wrap.append(label, range, num, note);
+      wrap.append(label, range, numInput, note);
       section.appendChild(wrap);
+      const { hiddenWhen } = ctl;
+      if (hiddenWhen) visibility.push(() => { wrap.hidden = hiddenWhen(params); });
     }
 
     // Lid-open preview slider (view only, not a print parameter).
@@ -178,6 +194,38 @@ function buildControls(onChange: () => void): void {
     }
     root.appendChild(section);
   }
+}
+
+function makeSelect(
+  key: EnumKey,
+  label: string,
+  options: Array<{ value: string; label: string }>,
+  onChange: () => void,
+): HTMLElement {
+  const wrap = document.createElement('div');
+  wrap.className = 'ctl select';
+  const lab = document.createElement('label');
+  lab.innerHTML = `<span>${label}</span>`;
+  const select = document.createElement('select');
+  for (const opt of options) {
+    const o = document.createElement('option');
+    o.value = opt.value;
+    o.textContent = opt.label;
+    select.appendChild(o);
+  }
+  select.value = params[key];
+  select.addEventListener('change', () => {
+    // Each option list is typed against its own parameter, so the value is
+    // always one that parameter accepts — but the key is only known at run
+    // time, which is what the assign is working around.
+    Object.assign(params, { [key]: select.value });
+    onChange();
+  });
+  syncers.push(() => {
+    select.value = params[key];
+  });
+  wrap.append(lab, select);
+  return wrap;
 }
 
 function makeToggle(label: string, initial: boolean, onChange: (v: boolean) => void): HTMLElement {
@@ -204,6 +252,7 @@ let last: BuildResult | null = null;
 function rebuild(): void {
   const t0 = performance.now();
   save(params);
+  syncVisibility();
   last = build(params);
   const d = last.derived;
   preview.update(

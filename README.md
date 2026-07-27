@@ -16,11 +16,15 @@ npm run dev
 
 ## What it makes
 
-A rounded-corner tray with a grid of slots and an optional sliding lid.
+A tray with a grid of slots and an optional sliding lid.
 
+- **Shape** — a rounded rectangle, or an oval: the same outline at the
+  largest radius the box can carry, which turns both short ends into
+  semicircles.
 - **Size** — outer width / depth / height, from 10 mm up.
 - **Slots** — columns × rows, dividers generated automatically.
-- **Shell** — wall, floor and divider thickness, corner radius.
+- **Shell** — wall, floor and divider thickness, corner radius, and how the
+  inside of a slot meets its floor.
 - **Pattern** — flutes, slats or bands carved into the outer walls, with
   pitch, depth, and margins that set how much plain wall is left top and
   bottom.
@@ -30,6 +34,32 @@ A rounded-corner tray with a grid of slots and an optional sliding lid.
 Every setting reports what it actually resolved to, under the control
 itself. Values get clamped when geometry or printing demands it, and the
 note tells you why and what to change.
+
+### The wall-to-floor edge
+
+Left square, cut back at 45°, or rounded. The transition is applied inside
+every slot, around the walls and the dividers alike, and it is clamped
+against the slot so a flat floor always remains.
+
+Both eased forms recede as they rise, so each printed layer sits inside the
+one below it and neither needs support. A fillet also puts material where a
+dropped part lands, which is the corner most likely to split along a layer
+line.
+
+### What the oval changes
+
+An oval is not a separate construction — everything downstream reads one
+derived radius, so slots, wall patterns and the lid follow the curve without
+knowing about it. Two consequences are worth knowing before choosing it:
+
+- Slots are laid out on a rectangle, so the ones at the ends run past the
+  curved wall. They are clipped to it and follow the curve rather than
+  ending in a straight chord.
+- The lid loses most of its grip. The front has to be opened back past the
+  whole corner arc before the rim can start, or the rim would feather to a
+  splinter where the outer curve meets the inner wall — and on an oval that
+  arc is half the depth. The lid still slides, but only its back half is
+  held; the front rests on a ledge. The app says so when it happens.
 
 ### The lid's fit
 

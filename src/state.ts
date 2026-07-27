@@ -1,4 +1,4 @@
-import { DEFAULTS, type Params, type PatternKind } from './params';
+import { DEFAULTS, type BoxShape, type FloorEdge, type Params, type PatternKind } from './params';
 
 export type NumKey = { [K in keyof Params]: Params[K] extends number ? K : never }[keyof Params];
 
@@ -20,6 +20,7 @@ export const LIMITS: Record<NumKey, Limit> = {
   floor: { min: 1.2, max: 4, step: 0.1 },
   divider: { min: 0.8, max: 3, step: 0.1 },
   cornerR: { min: 0, max: 12, step: 0.5 },
+  floorEdgeR: { min: 0.2, max: 8, step: 0.1 },
   patternPitch: { min: 0.8, max: 30, step: 0.1 },
   patternDepth: { min: 0.1, max: 4, step: 0.05 },
   patternMarginBottom: { min: 0, max: 40, step: 0.5 },
@@ -30,10 +31,17 @@ export const LIMITS: Record<NumKey, Limit> = {
   lidGap: { min: 0, max: 3, step: 0.05 },
 };
 
-const PATTERN_KINDS: PatternKind[] = ['none', 'flutes', 'slats', 'bands'];
+/** The set of values each non-numeric, non-boolean parameter accepts. A
+ *  hand-edited link carrying anything else falls back to the default. */
+const ENUMS = {
+  pattern: ['none', 'flutes', 'slats', 'bands'] satisfies PatternKind[],
+  shape: ['rect', 'oval'] satisfies BoxShape[],
+  floorEdge: ['none', 'chamfer', 'fillet'] satisfies FloorEdge[],
+} as Partial<Record<keyof Params, readonly string[]>>;
 
 /** Short URL keys — the query string stays readable and hand-editable. */
 const KEYS: Record<string, keyof Params> = {
+  shape: 'shape',
   w: 'width',
   d: 'depth',
   h: 'height',
@@ -43,6 +51,8 @@ const KEYS: Record<string, keyof Params> = {
   floor: 'floor',
   div: 'divider',
   rad: 'cornerR',
+  fe: 'floorEdge',
+  fer: 'floorEdgeR',
   pat: 'pattern',
   pitch: 'patternPitch',
   pdep: 'patternDepth',
@@ -82,8 +92,12 @@ export function fromQuery(query: string): Params {
     const raw = usp.get(short);
     // Absent or blank (`w=`) both mean "use the default".
     if (raw === null || raw.trim() === '') continue;
-    if (key === 'pattern') {
-      if ((PATTERN_KINDS as string[]).includes(raw)) p.pattern = raw as PatternKind;
+    const allowed = ENUMS[key];
+    if (allowed) {
+      // `ENUMS` pairs each key with exactly the values its parameter takes,
+      // so a value that passes this check is a legal one — but the key is
+      // only known at run time, which is what the assign is working around.
+      if (allowed.includes(raw)) Object.assign(p, { [key]: raw });
     } else if (key === 'lid') {
       p.lid = raw === '1' || raw === 'true';
     } else {

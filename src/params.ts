@@ -1,5 +1,14 @@
 export type PatternKind = 'none' | 'flutes' | 'slats' | 'bands';
 
+/** Outline of the box in plan. `oval` is a stadium: the two short ends are
+ *  full semicircles joined by straight sides. It is the same rounded
+ *  rectangle the rest of the code already draws, at the largest radius the
+ *  box can carry, so patterns, slots and the lid all follow it unchanged. */
+export type BoxShape = 'rect' | 'oval';
+
+/** How the inside of a slot meets its floor. */
+export type FloorEdge = 'none' | 'chamfer' | 'fillet';
+
 /** Chamfer on every top-facing edge, in mm. Small enough to stay a detail,
  *  big enough that a printed edge is not sharp in the hand. It is shared
  *  because the lid's top chamfer is one of the two faces bounding the lid
@@ -7,6 +16,9 @@ export type PatternKind = 'none' | 'flutes' | 'slats' | 'bands';
 export const CHAMFER = 0.6;
 
 export interface Params {
+  /** Plan outline. `rect` uses `cornerR`; `oval` overrides it with half the
+   *  short side, which turns both ends into semicircles. */
+  shape: BoxShape;
   /** Outer dimensions in mm. */
   width: number;
   depth: number;
@@ -18,8 +30,16 @@ export interface Params {
   wall: number;
   floor: number;
   divider: number;
-  /** Outer corner radius in mm. */
+  /** Outer corner radius in mm. Ignored when `shape` is `oval`. */
   cornerR: number;
+  /** How the wall and divider faces inside a slot meet the slot floor: left
+   *  square, cut back at 45 degrees, or rounded. Both eased forms recede as
+   *  they rise, so each layer sits inside the one below and they print
+   *  without support. */
+  floorEdge: FloorEdge;
+  /** Size of that transition in mm — the chamfer's leg, or the fillet's
+   *  radius. Clamped against the slot, which has to keep a flat floor. */
+  floorEdgeR: number;
   /** Sliding lid. */
   lid: boolean;
   lidT: number;
@@ -58,6 +78,7 @@ export interface Params {
 }
 
 export const DEFAULTS: Params = {
+  shape: 'rect',
   width: 120,
   depth: 80,
   height: 40,
@@ -67,6 +88,8 @@ export const DEFAULTS: Params = {
   floor: 2.0,
   divider: 1.2,
   cornerR: 4,
+  floorEdge: 'fillet',
+  floorEdgeR: 1.5,
   lid: true,
   lidT: 2.4,
   clearance: 0.25,
@@ -84,6 +107,11 @@ export const DEFAULTS: Params = {
 
 /** Values derived from Params that both geometry and preview need. */
 export interface Derived {
+  /** The outer corner radius actually used: `Params.cornerR` for a rectangle,
+   *  half the short side for an oval, and never more than the box can carry.
+   *  Every part of the geometry reads this rather than `Params.cornerR`, so
+   *  the shape is decided in one place. */
+  cornerR: number;
   innerW: number;
   innerD: number;
   innerR: number;
@@ -91,6 +119,9 @@ export interface Derived {
   slotW: number;
   slotD: number;
   slotH: number;
+  /** Floor-edge size after clamping against the slot. Zero when the edge is
+   *  left square. */
+  floorEdgeR: number;
   /** Groove engagement depth into each wall. */
   g: number;
   /** Groove band height (lid thickness + vertical clearance). */
@@ -132,7 +163,13 @@ export function derive(p: Params): Derived {
   const notes: Derived['notes'] = {};
   const innerW = p.width - 2 * p.wall;
   const innerD = p.depth - 2 * p.wall;
-  const innerR = Math.max(p.cornerR - p.wall, 0);
+  // A corner can never be rounder than half the short side; at exactly half
+  // the two corner arcs on that side meet and the box becomes an oval. That
+  // is all `oval` is, so one clamp covers both shapes — and it also keeps a
+  // 12 mm radius off a 10 mm box.
+  const maxCornerR = Math.min(p.width, p.depth) / 2;
+  const cornerR = p.shape === 'oval' ? maxCornerR : Math.min(p.cornerR, maxCornerR);
+  const innerR = Math.max(cornerR - p.wall, 0);
 
   const slotW = (innerW - (p.cols - 1) * p.divider) / p.cols;
   const slotD = (innerD - (p.rows - 1) * p.divider) / p.rows;
@@ -151,12 +188,10 @@ export function derive(p: Params): Derived {
   // in, and that cut ends in a 45-degree ramp rather than a blunt face, so
   // it reaches further back the higher it goes. On a large box this is
   // nothing; on a small one the cut can swallow the entire box above the
-  // groove. The radius here is the one the box can actually carry, not the
-  // one asked for — a 10 mm box cannot have an 8 mm corner, and using the
-  // asked-for value pushed the cut 3 mm further back than the corner it was
-  // meant to clear.
-  const cornerREff = Math.min(p.cornerR, Math.min(p.width, p.depth) / 2);
-  const frontDepth = Math.max(p.wall + g, cornerREff + 0.5);
+  // groove. It follows the radius the box actually carries, which on an oval
+  // is half the short side — so the opening reaches back past the whole
+  // curved end.
+  const frontDepth = Math.max(p.wall + g, cornerR + 0.5);
   // The ramp rises over (lidRecess + lidT), so that is how much further back
   // the cut reaches at the top of the box than at the groove.
   const lidReach = frontDepth + p.lidRecess + p.lidT;
@@ -200,6 +235,16 @@ export function derive(p: Params): Derived {
   const lidW = innerW + 2 * g - 2 * p.clearance;
   const lidL = p.depth - p.wall + g - p.clearance;
 
+  // The floor edge eats into the slot from every side at once and climbs its
+  // walls, so both bound it. A third of the short side leaves a flat floor
+  // that still reads as a floor rather than a dish, and half the slot depth
+  // keeps the transition clear of the rim.
+  const floorEdgeWant = p.floorEdge === 'none' ? 0 : p.floorEdgeR;
+  const floorEdgeR = Math.max(
+    0,
+    Math.min(floorEdgeWant, Math.min(slotW, slotD) / 3, slotH / 2),
+  );
+
   if (slotW < 8 || slotD < 8) {
     warnings.push(
       `Slots are ${slotW.toFixed(1)} × ${slotD.toFixed(1)} mm — below ~8 mm they stop being useful. Reduce the grid or enlarge the box.`,
@@ -211,6 +256,16 @@ export function derive(p: Params): Derived {
       grooveZ < p.floor + 2
         ? `No room for a sliding lid: the groove would sit ${grooveZ.toFixed(1)} mm up, at or below the ${p.floor.toFixed(1)} mm floor. The lid was left off — raise the height above ${(p.floor + 2 + p.lidRecess + p.lidT).toFixed(0)} mm.`
         : `No room for a sliding lid: opening the front and ramping it out uses ${lidReach.toFixed(1)} mm of the ${p.depth} mm depth, leaving ${lidTravel.toFixed(1)} mm of groove. The lid was left off — increase the depth above ${Math.ceil(needDepth)} mm, or reduce the corner radius.`,
+    );
+  }
+  // The rim can only start once the front opening has cleared the corner
+  // arc, and on an oval that arc is the whole end of the box — so half the
+  // depth is spent before the groove begins. The lid still slides and still
+  // holds, but only over what is left; the rest of it rests on a ledge.
+  const lidGrip = p.depth - p.wall + g - frontDepth;
+  if (lidOn && lidGrip < lidL * 0.75) {
+    warnings.push(
+      `The groove holds only the back ${lidGrip.toFixed(0)} mm of the lid's ${lidL.toFixed(0)} mm: the front has to be opened past the whole curved end, which on an oval is half the depth. The front of the lid rests on a ledge and lifts straight off. A rectangle with a smaller corner radius holds the lid along its full length.`,
     );
   }
   if (lidOn && slotH < 8) {
@@ -282,6 +337,18 @@ export function derive(p: Params): Derived {
   if (lidOn) {
     notes.lidGap = `The lid can lift ${lidLift.toFixed(2)} mm; ${rimT.toFixed(2)} mm of rim holds it.`;
   }
+  // Nothing to say when the shape is an oval: the control is hidden, since
+  // the radius is no longer the user's to set.
+  if (p.shape === 'rect' && cornerR < p.cornerR - 1e-6) {
+    notes.cornerR = `Rounding ${cornerR.toFixed(1)} mm, not ${p.cornerR.toFixed(1)} — the corners already meet, which makes this an oval.`;
+  }
+  if (p.floorEdge !== 'none') {
+    const kind = p.floorEdge === 'fillet' ? 'Rounding' : 'Chamfering';
+    notes.floorEdgeR =
+      floorEdgeR < floorEdgeWant - 1e-6
+        ? `${kind} ${floorEdgeR.toFixed(2)} mm, not ${floorEdgeWant.toFixed(2)} — the slot is too small to give up more.`
+        : `${kind} the full ${floorEdgeR.toFixed(2)} mm; ${(Math.min(slotW, slotD) - 2 * floorEdgeR).toFixed(1)} mm of flat floor is left across the slot.`;
+  }
 
   if (p.pattern !== 'none') {
     if (patternDepthEff < p.patternDepth - 1e-6) {
@@ -315,7 +382,7 @@ export function derive(p: Params): Derived {
     }
   }
   return {
-    innerW, innerD, innerR, slotW, slotD, slotH,
+    cornerR, innerW, innerD, innerR, slotW, slotD, slotH, floorEdgeR,
     g, grooveH, grooveZ, rimT, lidGapEff, lidLift, lidW, lidL,
     lidOn, frontDepth, lidTravel,
     patternZ0, patternZ1, patternDepthEff, warnings, notes,
