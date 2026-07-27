@@ -77,10 +77,12 @@ Three controls, each with one job:
 ## Printing without supports
 
 No downward-facing surface is shallower than 45°, so both parts print
-upright unaided. The lid groove's ceiling is a 45° ramp; wall-pattern
-grooves fade out over their own depth at both ends of the band rather than
-ending in a flat ceiling. Top edges carry a 0.6 mm chamfer so nothing is
-sharp in the hand.
+upright unaided. The lid groove's ceiling is a 45° ramp; a wall-pattern
+groove that ends under plain wall fades out over its own depth rather than
+ending in a flat ceiling. At a zero margin there is no wall to overhang —
+the groove runs off the build plate at the bottom, and out through the top
+face at the top — so it stays at full depth right to the edge. Top edges
+carry a 0.6 mm chamfer so nothing is sharp in the hand.
 
 Solids come from [manifold-3d](https://github.com/elalish/manifold), so
 exported STLs are watertight.

@@ -399,40 +399,46 @@ export function build(p: Params): BuildResult {
       // coincident with `wavy` however shallow the pattern is.
       const sr = cornerR + OUT;
       const shell = roundedRect(-OUT, -OUT, W + OUT, D + OUT, [sr, sr, sr, sr]);
-      // At a zero bottom margin the cut's floor would land exactly on the
-      // box's floor. Coplanar boundaries are the same trap as a zero-volume
-      // cut: the boolean can leave duplicate faces on the build-plate
-      // surface. Starting the cut below the plate keeps it a clean crossing.
-      const cz0 = z0 <= 1e-6 ? -1 : z0;
+      // Where a margin is zero the band ends at the box itself, and the cut
+      // has to cross that face rather than stop on it: a boundary exactly
+      // coplanar with the build plate or the box top is the same trap as a
+      // zero-volume cut, and leaves the boolean duplicating faces there.
+      const atPlate = z0 <= 1e-6;
+      const atTop = z1 >= H - 1e-6;
+      const cz0 = atPlate ? -1 : z0;
+      const cz1 = atTop ? H + 1 : z1;
       let cut = keep(
-        keep(extrudeZ(shell, cz0, z1)).subtract(keep(extrudeZ(wavy, cz0 - 1, z1 + 1))),
+        keep(extrudeZ(shell, cz0, cz1)).subtract(keep(extrudeZ(wavy, cz0 - 1, cz1 + 1))),
       );
-      // Every groove would otherwise end in a flat ceiling at the top of
-      // the band — a horizontal overhang needing support. Clipping the cut
-      // against a boundary that closes in over the last `ramp` of height
-      // fades each groove out at 45 degrees instead.
       const ramp = de + SKIN;
       const ri = Math.max(cornerR - ramp, 0);
       const insetOutline = roundedRect(
         ramp, ramp, W - ramp, D - ramp, [ri, ri, ri, ri],
       );
-      // Carried on past the wall surface (to `shell`, OUT beyond it) so the
-      // boundary is exactly flush at z1 rather than approaching it: ending
-      // at the surface itself leaves a micron-thin flat ledge on every
-      // groove. The slope stays 45 degrees throughout.
-      cut = keep(cut.subtract(keep(
-        loft(insetOutline, z1 - ramp, shell, z1 + OUT),
-      )));
+      // Under plain wall every groove would end in a flat ceiling — a
+      // horizontal overhang needing support. Clipping the cut against a
+      // boundary that closes in over the last `ramp` of height fades each
+      // groove out at 45 degrees instead. Carried on past the wall surface
+      // (to `shell`, OUT beyond it) so the boundary is exactly flush at z1
+      // rather than approaching it: ending at the surface itself leaves a
+      // micron-thin flat ledge on every groove.
+      //
+      // At a zero top margin there is no wall above the band to overhang —
+      // the groove opens through the top face — so the fade has nothing to
+      // support and would only leave a plain strip where the margin says
+      // there should be none. The bottom is skipped for the same reason.
+      if (!atTop) {
+        cut = keep(cut.subtract(keep(
+          loft(insetOutline, z1 - ramp, shell, z1 + OUT),
+        )));
+      }
       // The groove floors face upward, so the bottom of the band needs no
       // ramp to print — but left square it is a hard horizontal edge where
       // the grooves begin, and a hard edge on an otherwise textured wall is
       // exactly the kind of line the texture is there to avoid. Mirroring
       // the top fade brings each groove in from nothing over the same
-      // 45-degree run, so the band has no crisp edge at either end. Only
-      // when there is a margin to fade within: at a zero bottom margin the
-      // pattern runs off the build plate at full depth, and fading there
-      // would just make the first layers plain.
-      if (z0 > 1e-6) {
+      // 45-degree run, so the band has no crisp edge at either end.
+      if (!atPlate) {
         cut = keep(cut.subtract(keep(
           loft(shell, z0 - OUT, insetOutline, z0 + ramp),
         )));
