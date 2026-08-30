@@ -1,4 +1,4 @@
-import { DEFAULTS, type BoxShape, type FloorEdge, type Params, type PatternKind } from './params';
+import { DEFAULTS, type BoxShape, type FloorEdge, type Params, type PatternKind, type WallStyle } from './params';
 
 export type NumKey = { [K in keyof Params]: Params[K] extends number ? K : never }[keyof Params];
 
@@ -20,6 +20,7 @@ export const LIMITS: Record<NumKey, Limit> = {
   floor: { min: 1.2, max: 4, step: 0.1 },
   divider: { min: 0.8, max: 3, step: 0.1 },
   cornerR: { min: 0, max: 12, step: 0.5 },
+  wallAngle: { min: 0, max: 20, step: 0.5 },
   floorEdgeR: { min: 0.2, max: 8, step: 0.1 },
   patternPitch: { min: 0.8, max: 30, step: 0.1 },
   patternDepth: { min: 0.1, max: 4, step: 0.05 },
@@ -36,12 +37,15 @@ export const LIMITS: Record<NumKey, Limit> = {
 const ENUMS = {
   pattern: ['none', 'flutes', 'slats', 'bands'] satisfies PatternKind[],
   shape: ['rect', 'oval'] satisfies BoxShape[],
+  wallStyle: ['straight', 'angled'] satisfies WallStyle[],
   floorEdge: ['none', 'chamfer', 'fillet'] satisfies FloorEdge[],
 } as Partial<Record<keyof Params, readonly string[]>>;
 
 /** Short URL keys — the query string stays readable and hand-editable. */
 const KEYS: Record<string, keyof Params> = {
   shape: 'shape',
+  wstyle: 'wallStyle',
+  wang: 'wallAngle',
   w: 'width',
   d: 'depth',
   h: 'height',

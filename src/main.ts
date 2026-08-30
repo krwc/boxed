@@ -1,11 +1,11 @@
-import { DEFAULTS, derive, type BoxShape, type FloorEdge, type Params, type PatternKind } from './params';
+import { DEFAULTS, derive, type BoxShape, type FloorEdge, type Params, type PatternKind, type WallStyle } from './params';
 import { initManifold, build, type BuildResult } from './geometry';
 import { Preview } from './preview';
 import { toBinarySTL, download } from './stl';
 import { LIMITS, clamp, loadInitial, save, fromQuery, toQuery, type NumKey } from './state';
 
 /** The parameters offered as a fixed list of choices rather than a slider. */
-type EnumKey = 'shape' | 'pattern' | 'floorEdge';
+type EnumKey = 'shape' | 'wallStyle' | 'pattern' | 'floorEdge';
 
 /** A group's controls are one ordered list, so a choice can sit next to the
  *  slider it governs instead of being pinned to the top of the group. */
@@ -30,6 +30,11 @@ const num = (key: NumKey, label: string, hiddenWhen?: (p: Params) => boolean): C
 const SHAPES: Array<{ value: BoxShape; label: string }> = [
   { value: 'rect', label: 'Rectangle — rounded corners' },
   { value: 'oval', label: 'Oval — semicircular ends' },
+];
+
+const WALL_STYLES: Array<{ value: WallStyle; label: string }> = [
+  { value: 'straight', label: 'Straight — vertical walls' },
+  { value: 'angled', label: 'Angled — flared walls' },
 ];
 
 const FLOOR_EDGES: Array<{ value: FloorEdge; label: string }> = [
@@ -62,6 +67,8 @@ const GROUPS: Group[] = [
   {
     title: 'Shell',
     ctls: [
+      { kind: 'enum', key: 'wallStyle', label: 'Wall profile', options: WALL_STYLES },
+      num('wallAngle', 'Wall draft angle', (p) => p.wallStyle !== 'angled'),
       num('wall', 'Wall'),
       num('floor', 'Floor'),
       num('divider', 'Divider'),
@@ -141,6 +148,8 @@ function buildControls(onChange: () => void): void {
       label.innerHTML = `<span>${ctl.label}</span><span class="unit">mm</span>`;
       if (ctl.key === 'cols' || ctl.key === 'rows') {
         label.innerHTML = `<span>${ctl.label}</span><span class="unit"></span>`;
+      } else if (ctl.key === 'wallAngle') {
+        label.innerHTML = `<span>${ctl.label}</span><span class="unit">°</span>`;
       }
       const lim = LIMITS[ctl.key];
       const range = document.createElement('input');

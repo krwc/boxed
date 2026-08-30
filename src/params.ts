@@ -6,6 +6,9 @@ export type PatternKind = 'none' | 'flutes' | 'slats' | 'bands';
  *  box can carry, so patterns, slots and the lid all follow it unchanged. */
 export type BoxShape = 'rect' | 'oval';
 
+/** Outer shell wall profile along vertical height. */
+export type WallStyle = 'straight' | 'angled';
+
 /** How the inside of a slot meets its floor. */
 export type FloorEdge = 'none' | 'chamfer' | 'fillet';
 
@@ -19,6 +22,11 @@ export interface Params {
   /** Plan outline. `rect` uses `cornerR`; `oval` overrides it with half the
    *  short side, which turns both ends into semicircles. */
   shape: BoxShape;
+  /** Outer wall vertical profile. */
+  wallStyle: WallStyle;
+  /** Draft angle for angled walls in degrees (0 to 20). Positive angles
+   *  flare outward toward top. */
+  wallAngle: number;
   /** Outer dimensions in mm. */
   width: number;
   depth: number;
@@ -79,6 +87,8 @@ export interface Params {
 
 export const DEFAULTS: Params = {
   shape: 'rect',
+  wallStyle: 'straight',
+  wallAngle: 5,
   width: 120,
   depth: 80,
   height: 40,
@@ -161,13 +171,21 @@ export interface Derived {
 export function derive(p: Params): Derived {
   const warnings: string[] = [];
   const notes: Derived['notes'] = {};
-  const innerW = p.width - 2 * p.wall;
-  const innerD = p.depth - 2 * p.wall;
+  let minOuterW = p.width;
+  let minOuterD = p.depth;
+  if (p.wallStyle === 'angled') {
+    const rad = (Math.abs(p.wallAngle) * Math.PI) / 180;
+    const maxDelta = p.height * Math.tan(rad);
+    minOuterW = Math.max(10, p.width - 2 * maxDelta);
+    minOuterD = Math.max(10, p.depth - 2 * maxDelta);
+  }
+  const innerW = minOuterW - 2 * p.wall;
+  const innerD = minOuterD - 2 * p.wall;
   // A corner can never be rounder than half the short side; at exactly half
   // the two corner arcs on that side meet and the box becomes an oval. That
   // is all `oval` is, so one clamp covers both shapes — and it also keeps a
   // 12 mm radius off a 10 mm box.
-  const maxCornerR = Math.min(p.width, p.depth) / 2;
+  const maxCornerR = Math.min(minOuterW, minOuterD) / 2;
   const cornerR = p.shape === 'oval' ? maxCornerR : Math.min(p.cornerR, maxCornerR);
   const innerR = Math.max(cornerR - p.wall, 0);
 
@@ -333,6 +351,11 @@ export function derive(p: Params): Derived {
         ? `Crosses the lid groove, which starts ${grooveFromTop.toFixed(1)} mm below the top. That caps the depth — raise this to ${grooveFromTop.toFixed(1)} mm to match a lidless box.`
         : `Clears the lid groove, which starts ${grooveFromTop.toFixed(1)} mm below the top. This box carves the same as a lidless one.`;
     }
+  }
+  if (p.wallStyle === 'angled') {
+    const rad = (Math.max(0, p.wallAngle) * Math.PI) / 180;
+    const delta = p.height * Math.tan(rad);
+    notes.wallAngle = `Flaring outward at ${p.wallAngle.toFixed(1)}° (${(p.width - 2 * delta).toFixed(1)} × ${(p.depth - 2 * delta).toFixed(1)} mm base)`;
   }
   if (lidOn) {
     notes.lidGap = `The lid can lift ${lidLift.toFixed(2)} mm; ${rimT.toFixed(2)} mm of rim holds it.`;
