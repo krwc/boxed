@@ -23,7 +23,7 @@ A tray with a grid of slots and an optional sliding lid.
   semicircles.
 - **Size** — outer width / depth / height, from 10 mm up.
 - **Slots** — columns × rows, dividers generated automatically.
-- **Shell** — wall, floor and divider thickness, corner radius, and how the
+- **Shell** — wall profile (straight vertical or angled draft/flare), wall, floor and divider thickness, corner radius, and how the
   inside of a slot meets its floor.
 - **Pattern** — flutes, slats or bands carved into the outer walls, with
   pitch, depth, and margins that set how much plain wall is left top and

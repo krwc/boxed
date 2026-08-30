@@ -82,6 +82,84 @@ function roundedRect(
   return out;
 }
 
+export interface OuterBounds {
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+  r: number;
+}
+
+export function getOuterBoundsAt(z: number, p: Params, derivedCornerR: number, by: number = 0): OuterBounds {
+  const H = p.height;
+  const t = Math.max(0, Math.min(1, H > 0 ? z / H : 0));
+  let delta = 0;
+
+  if (p.wallStyle === 'angled') {
+    const rad = (Math.max(0, p.wallAngle) * Math.PI) / 180;
+    const maxDelta = H * Math.tan(rad);
+    // Flared outward: top is full size (W x D), bottom is smaller by maxDelta
+    delta = -(1 - t) * maxDelta;
+  }
+
+  const w = Math.max(2, p.width + 2 * delta - 2 * by);
+  const d = Math.max(2, p.depth + 2 * delta - 2 * by);
+  const cx = p.width / 2;
+  const cy = p.depth / 2;
+  const x0 = cx - w / 2;
+  const x1 = cx + w / 2;
+  const y0 = cy - d / 2;
+  const y1 = cy + d / 2;
+  const maxR = Math.min(w / 2, d / 2) - 1e-4;
+  const rawR = p.shape === 'oval' ? maxR : Math.max(0, derivedCornerR + delta - by);
+  const r = Math.max(0.01, Math.min(rawR, maxR));
+
+  return { x0, y0, x1, y1, r };
+}
+
+export function outerPolyAt(z: number, p: Params, derivedCornerR: number, by: number = 0, seg?: number): Vec2[] {
+  const b = getOuterBoundsAt(z, p, derivedCornerR, by);
+  return roundedRect(b.x0, b.y0, b.x1, b.y1, [b.r, b.r, b.r, b.r], seg);
+}
+
+/**
+ * Builds the inner cavity solid following outerPolyAt(z, p, cornerR, p.wall + by)
+ * to maintain uniform wall thickness (p.wall) along angled walls.
+ */
+function buildCavitySolid(
+  p: Params, cornerR: number, z0: number, z1: number, fr: number, kind: FloorEdge,
+): Manifold {
+  const rings: Array<[number, number]> = [];
+  if (kind === 'none' || fr <= 1e-6) {
+    rings.push([0, 0]);
+  } else if (kind === 'chamfer') {
+    rings.push([0, fr], [fr, 0]);
+  } else {
+    const n = Math.max(4, Math.min(24, Math.ceil(((Math.PI / 2) * fr) / 0.5)));
+    for (let i = 0; i <= n; i++) {
+      const a = (Math.PI / 2) * (i / n);
+      rings.push([fr * (1 - Math.cos(a)), fr * (1 - Math.sin(a))]);
+    }
+  }
+  const pts: Vec3[] = [];
+  for (const [t, by] of rings) {
+    const z = z0 + t;
+    for (const [x, y] of outerPolyAt(z, p, cornerR, p.wall + by)) {
+      pts.push([x, y, z]);
+    }
+  }
+  const numZ = p.wallStyle === 'straight' ? 1 : 2;
+  for (let k = 0; k <= numZ; k++) {
+    const z = z0 + fr + (k * (z1 - (z0 + fr))) / numZ;
+    if (z <= z1) {
+      for (const [x, y] of outerPolyAt(z, p, cornerR, p.wall)) {
+        pts.push([x, y, z]);
+      }
+    }
+  }
+  return M.Manifold.hull(pts);
+}
+
 function extrudeZ(poly: Vec2[], z0: number, z1: number): Manifold {
   return M.Manifold.extrude([poly], z1 - z0).translate([0, 0, z0]);
 }
@@ -341,13 +419,17 @@ export function build(p: Params): BuildResult {
   const trash: Manifold[] = [];
   const keep = (m: Manifold) => (trash.push(m), m);
 
-  let box = keep(extrudeZ(roundedRect(0, 0, W, D, [cornerR, cornerR, cornerR, cornerR]), 0, H));
+  let box: Manifold;
+  if (p.wallStyle === 'straight') {
+    box = keep(extrudeZ(outerPolyAt(0, p, cornerR), 0, H));
+  } else {
+    box = keep(loft(outerPolyAt(0, p, cornerR), 0, outerPolyAt(H, p, cornerR), H));
+  }
 
   // Outer-wall pattern: carved into the skin between patternZ0 and
   // patternZ1, never changing the outer envelope or the inner cavity.
   const de = d.patternDepthEff;
   if (p.pattern !== 'none' && d.patternZ1 - d.patternZ0 >= 6 && de > 0.05) {
-    const outerPoly = roundedRect(0, 0, W, D, [cornerR, cornerR, cornerR, cornerR]);
     const { patternZ0: z0, patternZ1: z1 } = d;
     // Groove width for slat/band patterns: a third of the pitch, but never
     // so wide that neighbouring grooves merge into one continuous cut.
@@ -355,8 +437,6 @@ export function build(p: Params): BuildResult {
     if (p.pattern === 'bands') {
       // Horizontal grooves: thin rings of the wall skin, removed at
       // regular heights.
-      const rr = Math.max(cornerR - de, 0);
-      const inset = roundedRect(de, de, W - de, D - de, [rr, rr, rr, rr]);
       // Each band is deepest at its floor and fades back to the wall at its
       // ceiling, so the ceiling is a 45-degree slope rather than a flat
       // overhang. Reads as a shadow gap and needs no support. The band is
@@ -366,8 +446,12 @@ export function build(p: Params): BuildResult {
       for (let zc = z0 + p.patternPitch / 2; zc + bandH / 2 <= z1; zc += p.patternPitch) {
         const lo = zc - bandH / 2;
         const hi = zc + bandH / 2;
-        const slab = keep(extrudeZ(outerPoly, lo, hi));
-        const ring = keep(slab.subtract(keep(loft(inset, lo, outerPoly, hi))));
+        const outerLo = outerPolyAt(lo, p, cornerR);
+        const outerHi = outerPolyAt(hi, p, cornerR);
+        const insetLo = outerPolyAt(lo, p, cornerR, de);
+        const insetHi = outerPolyAt(hi, p, cornerR, de);
+        const slab = keep(loft(outerLo, lo, outerHi, hi));
+        const ring = keep(slab.subtract(keep(loft(insetLo, lo, outerHi, hi))));
         rings = rings ? keep(rings.add(ring)) : ring;
       }
       if (rings) box = keep(box.subtract(rings));
@@ -388,17 +472,17 @@ export function build(p: Params): BuildResult {
       const SKIN = 0.06;
       const OUT = 1;
       const featW = p.pattern === 'flutes' ? undefined : gw;
-      const wavy = displacedOutline(
-        0, 0, W, D, cornerR, p.patternPitch,
-        (s, eff) => SKIN + profile(s, eff),
-        featW,
-      );
-      // The outer face is a plain offset rectangle: it is a constant offset,
-      // so it needs no per-groove sampling, and keeping it coarse keeps the
-      // boolean cheap. OUT puts it clear of the wall, so it is never
-      // coincident with `wavy` however shallow the pattern is.
-      const sr = cornerR + OUT;
-      const shell = roundedRect(-OUT, -OUT, W + OUT, D + OUT, [sr, sr, sr, sr]);
+
+      const makeWavyAt = (z: number) => {
+        const b = getOuterBoundsAt(z, p, cornerR);
+        return displacedOutline(
+          b.x0, b.y0, b.x1, b.y1, b.r, p.patternPitch,
+          (s, eff) => SKIN + profile(s, eff),
+          featW,
+        );
+      };
+      const makeShellAt = (z: number) => outerPolyAt(z, p, cornerR, -OUT);
+
       // Where a margin is zero the band ends at the box itself, and the cut
       // has to cross that face rather than stop on it: a boundary exactly
       // coplanar with the build plate or the box top is the same trap as a
@@ -407,14 +491,26 @@ export function build(p: Params): BuildResult {
       const atTop = z1 >= H - 1e-6;
       const cz0 = atPlate ? -1 : z0;
       const cz1 = atTop ? H + 1 : z1;
-      let cut = keep(
-        keep(extrudeZ(shell, cz0, cz1)).subtract(keep(extrudeZ(wavy, cz0 - 1, cz1 + 1))),
-      );
+
+      const numSubSteps = 1;
+      let cut: Manifold | null = null;
+      for (let k = 0; k < numSubSteps; k++) {
+        const zA = cz0 + (k * (cz1 - cz0)) / numSubSteps;
+        const zB = cz0 + ((k + 1) * (cz1 - cz0)) / numSubSteps;
+        const wavyA = makeWavyAt(zA);
+        const wavyB = makeWavyAt(zB);
+        const shellA = makeShellAt(zA);
+        const shellB = makeShellAt(zB);
+        const shellLoft = keep(loft(shellA, zA, shellB, zB));
+        const wavyLoft = keep(loft(wavyA, zA - 0.001, wavyB, zB + 0.001));
+        const subCut = keep(shellLoft.subtract(wavyLoft));
+        cut = cut ? keep(cut.add(subCut)) : subCut;
+      }
+
       const ramp = de + SKIN;
-      const ri = Math.max(cornerR - ramp, 0);
-      const insetOutline = roundedRect(
-        ramp, ramp, W - ramp, D - ramp, [ri, ri, ri, ri],
-      );
+      const insetAt = (z: number) => outerPolyAt(z, p, cornerR, ramp);
+      const shellAt = (z: number) => outerPolyAt(z, p, cornerR, -OUT);
+
       // Under plain wall every groove would end in a flat ceiling — a
       // horizontal overhang needing support. Clipping the cut against a
       // boundary that closes in over the last `ramp` of height fades each
@@ -428,8 +524,8 @@ export function build(p: Params): BuildResult {
       // support and would only leave a plain strip where the margin says
       // there should be none. The bottom is skipped for the same reason.
       if (!atTop) {
-        cut = keep(cut.subtract(keep(
-          loft(insetOutline, z1 - ramp, shell, z1 + OUT),
+        cut = keep(cut!.subtract(keep(
+          loft(insetAt(z1 - ramp), z1 - ramp, shellAt(z1 + OUT), z1 + OUT),
         )));
       }
       // The groove floors face upward, so the bottom of the band needs no
@@ -439,11 +535,11 @@ export function build(p: Params): BuildResult {
       // the top fade brings each groove in from nothing over the same
       // 45-degree run, so the band has no crisp edge at either end.
       if (!atPlate) {
-        cut = keep(cut.subtract(keep(
-          loft(shell, z0 - OUT, insetOutline, z0 + ramp),
+        cut = keep(cut!.subtract(keep(
+          loft(shellAt(z0 - OUT), z0 - OUT, insetAt(z0 + ramp), z0 + ramp),
         )));
       }
-      box = keep(box.subtract(cut));
+      box = keep(box.subtract(cut!));
     }
   }
 
@@ -459,15 +555,16 @@ export function build(p: Params): BuildResult {
     Math.min(d.slotW, d.slotD) / 4,
   );
   const fr = d.floorEdgeR;
+  const gridX0 = W / 2 - d.innerW / 2;
+  const gridY0 = D / 2 - d.innerD / 2;
   const cavityAt: Inset = (by) =>
-    roundedRect(wall + by, wall + by, W - wall - by, D - wall - by,
+    roundedRect(gridX0 + by, gridY0 + by, gridX0 + d.innerW - by, gridY0 + d.innerD - by,
       [innerR - by, innerR - by, innerR - by, innerR - by]);
-  // Pockets are laid out on the inner *rectangle*, so wherever the inner
-  // corner is rounder than the pocket — most of all on an oval, where it is
-  // half the box — a corner pocket runs past the curved wall and opens a
-  // hole in it. Clipping the pocket to the cavity keeps the wall at a
-  // constant thickness whatever the outline, and the clipped slot follows
-  // the curve instead of ending in a straight chord.
+
+  // Pockets are laid out on the inner rectangle at the floor level. External
+  // pocket boundaries extend outward past the shell so that intersecting
+  // each pocket cut with cavitySolid trims the cavity walls along the outer
+  // wall contour (straight or angled), maintaining a uniform wall thickness.
   //
   // Pulling a convex outline inward distributes over intersection, so
   // easing the pocket and the cavity separately and intersecting the two
@@ -475,35 +572,41 @@ export function build(p: Params): BuildResult {
   // because it means the cavity's eased solid is built once and shared,
   // rather than a clipped outline having to be offset per pocket.
   let cavitySolid: Manifold | null = null;
-  let cavityLip: Manifold | null = null;
   for (let i = 0; i < p.cols; i++) {
     for (let j = 0; j < p.rows; j++) {
-      const x0 = wall + i * (d.slotW + p.divider);
-      const y0 = wall + j * (d.slotD + p.divider);
-      const x1 = x0 + d.slotW;
-      const y1 = y0 + d.slotD;
+      const sx0 = gridX0 + i * (d.slotW + p.divider);
+      const sy0 = gridY0 + j * (d.slotD + p.divider);
+      const sx1 = sx0 + d.slotW;
+      const sy1 = sy0 + d.slotD;
+
+      const px0 = i === 0 ? -100 : sx0;
+      const px1 = i === p.cols - 1 ? W + 100 : sx1;
+      const py0 = j === 0 ? -100 : sy0;
+      const py1 = j === p.rows - 1 ? D + 100 : sy1;
+
+      const pocketRadii: [number, number, number, number] = [
+        (i === 0 || j === 0) ? pocketR : 0,
+        (i === p.cols - 1 || j === 0) ? pocketR : 0,
+        (i === p.cols - 1 || j === p.rows - 1) ? pocketR : 0,
+        (i === 0 || j === p.rows - 1) ? pocketR : 0,
+      ];
+
       const pocketAt: Inset = (by) =>
-        roundedRect(x0 + by, y0 + by, x1 - by, y1 - by,
-          [pocketR - by, pocketR - by, pocketR - by, pocketR - by]);
-      // Most boxes need no clipping at all — a 4 mm corner on a 2 mm wall
-      // leaves the pocket well inside the cavity — so the test pays for the
-      // boolean it skips, and a plain rectangular box comes out exactly as
-      // it did before pockets learned to follow the wall.
-      const clip = !rrInside(x0, y0, x1, y1, pocketR, wall, wall, W - wall, D - wall, innerR);
+        roundedRect(px0 + by, py0 + by, px1 - by, py1 - by,
+          pocketRadii.map((r) => Math.max(0, r - by)) as [number, number, number, number]);
+
+      const clip = true;
       let cut = keep(easedPrism(pocketAt, p.floor, H + eps, fr, p.floorEdge));
       if (clip) {
-        cavitySolid ??= keep(easedPrism(cavityAt, p.floor, H + eps, fr, p.floorEdge));
+        cavitySolid ??= keep(buildCavitySolid(p, cornerR, p.floor, H + eps, fr, p.floorEdge));
         cut = keep(cut.intersect(cavitySolid));
       }
       box = keep(box.subtract(cut));
+
       // Ease the pocket's rim. With a lid the cavity opening is chamfered
       // instead, further down.
       if (!d.lidOn && CH > 0) {
-        let lip = keep(loft(pocketAt(0), H - CH, pocketAt(-CH), H + eps));
-        if (clip) {
-          cavityLip ??= keep(loft(cavityAt(0), H - CH, cavityAt(-CH), H + eps));
-          lip = keep(lip.intersect(cavityLip));
-        }
+        const lip = keep(loft(pocketAt(0), H - CH, pocketAt(-CH), H + eps));
         box = keep(box.subtract(lip));
       }
     }
@@ -512,11 +615,7 @@ export function build(p: Params): BuildResult {
   let lid: TriMesh | null = null;
   if (d.lidOn) {
     // Trim dividers down to the groove bottom so the lid can pass over them.
-    const cavity = keep(extrudeZ(
-      roundedRect(wall, wall, W - wall, D - wall, [0, 0, innerR, innerR]),
-      grooveZ,
-      H + eps,
-    ));
+    const cavity = keep(buildCavitySolid(p, cornerR, grooveZ, H + eps, 0, 'none'));
     box = keep(box.subtract(cavity));
 
     // The lid sits inset from the outer surface by (wall - g), so this
@@ -533,7 +632,7 @@ export function build(p: Params): BuildResult {
     // shows: the outer wall has already curved away at those corners, so
     // the square corner sits outside the box.
     const groovePoly = roundedRect(
-      wall - g, -1, W - wall + g, D - wall + g,
+      gridX0 - g, -1, gridX0 + d.innerW + g, D - wall + g,
       [0, 0, lidR, lidR],
     );
     // The groove's ceiling is a ramp spanning the engagement horizontally
@@ -546,16 +645,13 @@ export function build(p: Params): BuildResult {
     const rise = g;
     const bandTop = grooveZ + grooveH;
     const grooveTop = roundedRect(
-      wall, -1 + g, W - wall, D - wall,
+      gridX0, -1 + g, gridX0 + d.innerW, D - wall,
       [0, 0, lidR - g, lidR - g],
     );
     const groove = keep(keep(extrudeZ(groovePoly, grooveZ, bandTop - rise))
       .add(keep(loft(groovePoly, bandTop - rise, grooveTop, bandTop))));
     box = keep(box.subtract(groove));
 
-    const cavityOutline = roundedRect(
-      wall, wall, W - wall, D - wall, [0, 0, innerR, innerR],
-    );
     // Open the front above the groove: lower the front wall (and the rim
     // over it) to groove level so the lid can slide in. The cut runs the
     // full width rather than stopping at the groove's edge — stopping
@@ -583,12 +679,16 @@ export function build(p: Params): BuildResult {
       wall - g + clr, 0, W - wall + g - clr, D - wall + g - clr,
       [lidR, lidR, lidR, lidR],
     );
+
     // Ease the rim's inner edge, around the opening you reach into.
     if (CH > 0) {
-      box = keep(box.subtract(keep(loft(cavityOutline, H - CH, cavityAt(-CH), H + eps))));
+      const cavityOutline = outerPolyAt(H, p, cornerR, p.wall);
+      const cavityOutlineInset = outerPolyAt(H, p, cornerR, p.wall + CH);
+      box = keep(box.subtract(keep(loft(cavityOutline, H - CH, cavityOutlineInset, H + eps))));
     }
 
     let lidM = keep(extrudeZ(lidPoly, 0, p.lidT));
+
     // Ease the lid's top edge so it is not sharp in the hand.
     if (CH > 0 && p.lidT > CH * 2) {
       const lidTop = roundedRect(
@@ -612,6 +712,7 @@ export function build(p: Params): BuildResult {
     // either side of it. Zero length is a valid outcome: the capsule
     // degenerates to a single sphere, which reads as a round dimple.
     const scoopLen = Math.max(0, Math.min(d.lidW * 0.5, d.lidW - 2 * scoopR - 2));
+
     // A capsule is convex, so its convex hull is exact and one hull call
     // builds it. Stacking the cross-sections the dip actually passes
     // through — a stadium at each height — and hulling them beats unioning
@@ -655,9 +756,8 @@ export function build(p: Params): BuildResult {
   // catches the final silhouette. The front lip sits lower than H, so this
   // tool leaves it untouched.
   if (CH > 0) {
-    const outerFull = roundedRect(0, 0, W, D, [cornerR, cornerR, cornerR, cornerR]);
-    const tr = Math.max(cornerR - CH, 0);
-    const outerTop = roundedRect(CH, CH, W - CH, D - CH, [tr, tr, tr, tr]);
+    const outerFull = outerPolyAt(H, p, cornerR, 0);
+    const outerTop = outerPolyAt(H, p, cornerR, CH);
     const tool = keep(keep(extrudeZ(outerFull, -eps, H - CH))
       .add(keep(loft(outerFull, H - CH, outerTop, H))));
     box = keep(box.intersect(tool));
